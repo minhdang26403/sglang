@@ -558,7 +558,8 @@ class Scheduler(
         self.forward_ct: int = 0
         # Beats while the scheduler waits inside a step (`feed_watchdog`).
         self.watchdog_heartbeats: int = 0
-        # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
+        # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling
+        # policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         self.init_soft_watchdog()
@@ -1114,6 +1115,8 @@ class Scheduler(
         initialize_bf16_gemm_config()
 
         # This must be called after initialize_moe_config
+        # This is true under DP attention, where all DP ranks synchronize before the
+        # shared MLP/MoE layer on every step.
         self.require_mlp_sync = require_mlp_sync()
 
     def init_tp_model_worker(self):
@@ -1449,6 +1452,8 @@ class Scheduler(
         # Read on every prefill pass, so cache it.
         self.log_schedule_decisions = get_observability().log_schedule_decisions
         # The running decoding batch for continuous batching
+        # This is the persistent pool of active decode requests. Requests are moved to
+        # this batch after finishing its prefill (extend) phase.
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
         # Requests merged into a running batch, until they finish or a retract,
         # preemption or pause takes them out.
@@ -1507,6 +1512,12 @@ class Scheduler(
             self.chunked_prefill_size = None
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
+        # SGLang maintains at most one active, partially-completed chunked prefill
+        # request in `self.chunked_reqs` (exposed via the `self.chunked_req` property).
+        # It is reserved strictly for the overflow boundary: when the scheduler packs
+        # requests into a batch and hits one that cannot fit entirely within the
+        # remaining token budget, it slices that request-the head enters the batch, and
+        # the tail stays in `self.chunked_reqs`.
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
@@ -1517,7 +1528,39 @@ class Scheduler(
         """Profile a PP prefill latency model that sizes chunks per stage."""
         self.dynamic_chunk_sizer: Optional[DynamicChunkSizer] = None
         if not (get_schedule().enable_dynamic_chunking and get_parallel().pp_size > 1):
+            # When dynamic chunking is disabled or PP is not used, the scheduler falls
+            # back to the static `chunked_prefill_size`.
             return
+
+        # `DynamicChunkSizer` exists to eliminate pipeline bubbles caused by attention
+        # latency drift as context grows.
+        # In Pipeline Parallelism, different microbatches rotate across pipeline stages.
+        # To keep the pipeline saturated without idle stalls, every stage must take
+        # roughly the same amount of execution time per microbatch step.
+        # A static chunk size breaks this balance completely due to the mechanics of
+        # attention. When running chunked prefill, a chunk of size C must compute
+        # attention against all previously computed tokens plus its own chunk tokens.
+        # If you use a static chunk size (e.g., C = 512):
+        # Chunk 1  (H = 0):      Attend 512 queries over 512 keys    ──> Latency: ~3 ms
+        # Chunk 5  (H = 4,000):  Attend 512 queries over 4,512 keys  ──> Latency: ~8 ms
+        # Chunk 20 (H = 32,000): Attend 512 queries over 32,512 keys ──> Latency: ~24 ms
+        # Even though the chunk size C is identical, Chunk 20 takes 8x longer to execute
+        # than Chunk 1 because of the memory-bandwidth-bound attention scan over the
+        # historical KV cache.
+
+        # `DynamicChunkSizer` eliminates pipeline bubbles caused by prefill latency
+        # drift as the cached prefix grows.
+        # In Pipeline Parallelism, microbatches rotate across stages; to keep the
+        # pipeline saturated without stalls, each microbatch step should take roughly
+        # the same time across stages. A static chunk size `C` breaks this balance
+        # because attention cost scales as O(C * H + C^2) over the historical prefix
+        # length `H` plus the new chunk:
+        #   Chunk 1  (H = 0):      512 queries over    512 keys -> fast
+        #   Chunk 9  (H = 4,096):  512 queries over  4,608 keys -> slower
+        #   Chunk 65 (H = 32,768): 512 queries over 33,280 keys -> much slower
+        # `profile_and_fit()` benchmarks prefill latency at startup and fits a latency
+        # model so the scheduler can shrink `C` as `H` grows, keeping per-stage
+        # microbatch latency balanced.
         sizer = DynamicChunkSizer(
             model_runner=self.tp_worker.model_runner,
             model_config=self.model_config,
@@ -1682,6 +1725,11 @@ class Scheduler(
 
         # Init recv skipper and input blocker
         self.recv_skipper = SchedulerRecvSkipper.maybe_create()
+        # BUG: This also needs to check for `attn_cp_rank`, i.e.,
+        # `noop=(get_parallel().attn_tp_rank != 0 or get_parallel().attn_cp_rank != 0)`.
+        # One a rank with `attn_tp_rank = 0` and `attn_cp_rank > 0`, scheduler sets
+        # `noop=False`. Since this rank is not the DP leader, `_pull_raw_reqs` returns
+        # None. `self.input_blocker.handle(None)` then crashes on the first assert.
         self.input_blocker = (
             SchedulerInputBlocker(noop=get_parallel().attn_tp_rank != 0)
             if envs.SGLANG_ENABLE_COLOCATED_BATCH_GEN.get()
@@ -2205,6 +2253,8 @@ class Scheduler(
             return
 
         if self.device == "cpu":
+            # NOTE: This is defensive legacy code. In the current source tree, there's
+            # no direct call to 'synchronize'.
             self.schedule_stream.synchronize = lambda: None  # No-op for CPU
         elif (is_cuda() or _is_hip) and (
             self.enable_overlap or get_parallel().pp_size > 1
@@ -2216,11 +2266,22 @@ class Scheduler(
             if self._gpu_work_on_forward_stream():
                 self.schedule_stream = self.forward_stream
             elif self.schedule_stream.cuda_stream == self.forward_stream.cuda_stream:
+                # `torch.cuda.Stream` object is merely a lightweight Python wrapper
+                # around the low-level CUDA stream. Therefore, we need to check whether
+                # these two PyTorch streams wrap the same underlying CUDA stream. If
+                # yes, try to pick another PyTorch stream for `schedule_stream` because,
+                # otherwise, overlap scheduling is essentially disabled.
+
+                # Note that PyTorch does not have a separate `Stream` class for AMD
+                # ROCm/HIP. Instead, it reuses the exact same `torch.cuda.Stream` class.
                 self.schedule_stream = allocate_distinct_stream(
                     self.device_module, (self.forward_stream,)
                 )
         # The global WAR barrier fences the scheduler's next shared-buffer write
         # on the previous forward's read of the unified memory pool.
+        # The barrier is on by default for CUDA backend and optional for other backends.
+        # This is to avoid performance regression on other backends. Without this
+        # barrier, the same data hazard can still happen on other platforms.
         self._war_barrier_enabled = is_war_barrier_enabled()
         freeze_env_reads()
         with self.device_module.StreamContext(self.schedule_stream):
@@ -2234,10 +2295,26 @@ class Scheduler(
             return
         runner = self.model_worker.last_shared_read_runner
         ev = runner.shared_read_done_event
+        # NOTE: It's necessary to clear this event after every forward pass because some
+        # code path does not set this event after every iteration. If a stale event
+        # marker still persists, the 'schedule_stream' waits on that stale event, which
+        # essentially disables the WAR barrier. When the code does not set the event
+        # marker but WAR barrier is enabled, fall back to a coarse-grained barrier.
         runner.shared_read_done_event = None
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
+            # Fine-Grained Barrier
+            # A transformer forward pass may take 30 ms across 80 layers, but the model
+            # reads the shared input buffers only during the first 0.5 ms (embedding
+            # lookup and layer 0 input setup). Therefore, we only need to wait for the
+            # 'read_done' event to be recorded on the forward stream.
             self.schedule_stream.wait_event(ev)
         else:
+            # Coarse Fallback
+            # Wait until the entire previous forward pass finishes before executing any
+            # buffer writes. If delayed sampling is disabled, kernels enqueued on
+            # schedule stream must wait for both forward pass and sampling of the
+            # current batch. If delayed sampling is enabled (due to grammar update),
+            # schedule stream only wait for the forward pass.
             self.schedule_stream.wait_stream(self.forward_stream)
 
     def wait_for_launched_forward(self) -> None:
@@ -2270,13 +2347,18 @@ class Scheduler(
             plan = self.get_next_batch_to_run(
                 running_batch=self.running_batch, last_batch=self.last_batch
             )
+            # Update the current 'running_batch', which is the set of all requests that
+            # have finished the prefill phase.
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
             if batch:
+                # Launch both forward pass and sampling onto the GPU.
                 result = self.run_batch(batch)
+                # Inside this function, the CPU blocks waiting for the GPU to complete
+                # the sampling work and the sampled token IDs to be copied to the host.
                 self.process_batch_result(batch, result)
             else:
                 # When the server is idle, do self-check and re-init some states.
@@ -2403,6 +2485,12 @@ class Scheduler(
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
+
+        Intuitively, `stop_at_pause` indicates that the scheduler is in mid-flight
+        scheduling state and cannot safely run `pause_generation` (request handler for
+        `PauseGenerationReqInput`), so park the pause request (and everything after it)
+        instead of dispatching it. This parameter is used in PP or PD disaggregation
+        mode.
         """
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
@@ -2411,12 +2499,24 @@ class Scheduler(
                 self._add_request_to_queue(req)
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
+        # While inputs are held, any `AbortReq` objects from `_poll_timeout_aborts` are
+        # retained in `pause_state._held_inputs`, so polling again would see the same
+        # timed-out requests still in `waiting_queue` or in-flight batches and enqueue
+        # duplicate `AbortReq`s on every iteration. Even if `_poll_timeout_aborts()`
+        # found new timed out requests, we would hold them anyway, so there's no point
+        # in checking timed out requests in this case.
         if (
             not self.pause_state.holds_inputs()
             and get_parallel().pp_rank == 0
             and get_parallel().attn_tp_rank == 0
             and get_parallel().attn_cp_rank == 0
         ):
+            # Only one scheduler in each independent scheduling domain (i.e., each DP or
+            # Attention-DP replica) should make the timeout decision. Otherwise, every
+            # TP/CP/DP rank could independently generate duplicate aborts or make
+            # different decisions (due to clock skew or execution jitter across ranks),
+            # causing inconsistent request state and potentially divergent collective
+            # scheduling.
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
@@ -2464,6 +2564,9 @@ class Scheduler(
             if output is None:
                 output = self._rust_control_ack(recv_req)
             if output is not None:
+                # Work requests return None. They are converted into `Req` objects and
+                # appended to `waiting_queue`. Only control requests return output
+                # objects.
                 if get_parallel().pp_size > 1 and isinstance(
                     output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
                 ):
@@ -2510,6 +2613,9 @@ class Scheduler(
         handler ran; None for any other request, and under the Python frontend."""
         if not isinstance(recv_req, self._RUST_ACKED_CONTROL_REQUESTS):
             return None
+        # The handlers of control requests in `_RUST_ACKED_CONTROL_REQUESTS` returns
+        # None, but the Rust frontend expects an explict reply for them, so create one
+        # and send back to the Rust frontend.
         return ControlAckOutput() if self.rust_server is not None else None
 
     def send_control_output(self, output, recv_req) -> None:
@@ -2745,6 +2851,8 @@ class Scheduler(
         self.rust_server = rust_server
         # The rust server *is* the ingress source: SchedulerRequestReceiver
         # drains its request ring (rust_server_mode) instead of a zmq socket.
+        # `maybe_init_rust_server` must run after `init_ipc_channels` for this to take
+        # effect.
         self.recv_from_tokenizer = rust_server
         # The idle loop parks on the request ring in the server's wait_request,
         # only with --sleep-on-idle or the Python MM fallback.
@@ -3173,11 +3281,14 @@ class Scheduler(
             )
             return
         input_len = len(req.origin_input_ids)
+        # `req.sampling_params.max_new_tokens` is specified by the client.
         max_new_tokens = (
             req.sampling_params.max_new_tokens
             if req.sampling_params.max_new_tokens is not None
             else 1 << 30
         )
+        # `self.max_new_tokens_limit` is the server-wide cap controlled by the env
+        # variable.
         if self.max_new_tokens_limit is not None and self.max_new_tokens_limit > 0:
             if max_new_tokens > self.max_new_tokens_limit:
                 logger.warning(
@@ -3187,6 +3298,9 @@ class Scheduler(
                 )
             max_new_tokens = min(max_new_tokens, self.max_new_tokens_limit)
 
+        # `self.max_req_len` is the maximum total sequence length the model/server
+        # supports (e.g., 8192). Hence, `context_max_new_tokens` is simply how many new
+        # tokens still fit in the context window after this prompt.
         context_max_new_tokens = self.max_req_len - input_len
         max_new_tokens = max(
             0,
@@ -3214,6 +3328,7 @@ class Scheduler(
         retirement = window_retirement(
             shares_prefixes=self.tree_cache.supports_prefix_sharing()
         )
+        # Get the actual max number of new tokens given the current GPU memory budget.
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_len,
             max_new_tokens,
@@ -3482,10 +3597,25 @@ class Scheduler(
             recv_req.session_id is not None and self.enable_session_radix_cache
         )
 
+        # Stateful `SessionController` sessions and radix-native sessions are two
+        # different concepts: the former tracks server-side conversation history (client
+        # sends deltas), while the latter is stateless (client sends full prompt) and
+        # only tags KV for eviction priority. Both can enable session radix cache for
+        # session-aware KV tracking in `UnifiedRadixCache`.
+
+        # `recv_req.session_params.id` and `recv_req.session_id` cannot be set at the
+        # same time (enforced by `normalize_batch_and_arguments`). Therefore, when
+        # `radix_native_session` is True, `session_id` is already guaranteed to be
+        # `None`.
+        # TODO(dang): remove `or radix_native_session` part to avoid confusion.
         if session_id is None or radix_native_session:
             # Normal non-session request, or a radix-native session request
             if recv_req.input_embeds is not None:
-                # Generate fake input_ids based on the length of input_embeds
+                # Generate fake input_ids based on the length of input_embeds.
+                # `input_embeds` provides pre-computed embeddings for the entire prompt
+                # (no text/input_ids). Dummy token IDs let downstream length/slicing/KV
+                # bookkeeping work uniformly; the model skips the embedding lookup and
+                # uses `input_embeds` directly (and radix caching is bypassed).
                 seq_length = len(recv_req.input_embeds)
                 recv_req.input_ids = array("q", [1]) * seq_length
 
@@ -3542,14 +3672,30 @@ class Scheduler(
             req.tokenizer = self.tokenizer
 
             if radix_native_session:
+                # `radix_native_session` serves as a KV-cache lifecycle and eviction
+                # hint. Stamp the session's current generation ID onto `req` at
+                # admission so that when `req` finishes and calls
+                # `register_session_ref`, it can check whether the session was closed or
+                # re-opened with a newer generation (ABA) in the meantime and skip
+                # registering a stale reference. Active sessions' KV is protected ahead
+                # of unreferenced entries; closing a session dereferences (not
+                # invalidates) its KV for normal eviction.
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     recv_req.session_id
                 )
 
             if is_beam:
+                # Beam search is currently not supported for many modes, so check if
+                # this request can use beam search.
                 error_msg = self.beam_coordinator.validate_and_init(req, recv_req)
                 if error_msg:
                     logger.error(error_msg)
+                    # `prepare_abort` sets `finished_reason` to `FINISH_ABORT` directly
+                    # instead of setting `to_finish`. It's safe to do so since `req` has
+                    # never been admitted to any queue or batch yet. In addition, all
+                    # ranks in a DP group (if any) process the same set of requests and
+                    # will hit the same validation error, so there's no need to
+                    # broadcast `AbortReq` from a leader rank in the DP group.
                     prepare_abort(req, error_msg, status_code=HTTPStatus.BAD_REQUEST)
                     self.request_retirer.retire_unadmitted(req)
                     return
@@ -3576,6 +3722,12 @@ class Scheduler(
         ):
             # Session exists and is not closing: create request from session
             session = self.session_controller.get(session_id)
+            # With a session, the client only sends the new delta rather than the full
+            # prompt, and the engine reconstructs the full prompt from the session
+            # state. Because session state is volatile, a worker crash or idle session
+            # reap frees the session's data and triggers a session-not-found error; the
+            # client is responsible for re-opening a session and resending the full
+            # prompt.
             req = session.create_req(
                 recv_req,
                 self.tokenizer,
@@ -3585,12 +3737,18 @@ class Scheduler(
                 req_factory=partial(self._create_generation_req, recv_req),
             )
             if self.enable_session_radix_cache:
+                # This has the same effect as the `ensure_session_generation` above. It
+                # is just that we use the legacy `session_id` here.
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )
             # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
+            # BUG: `create_req` performs parameter validation, which can abort the
+            # request if its parameters are invalid. However, `create_req` uses
+            # `set_finish_with_abort` to abort request, which sets the `to_finish` field
+            # not `finished_reason`.
             if isinstance(req.finished_reason, FINISH_ABORT):
                 self.init_req_max_new_tokens(req)
                 self._add_request_to_queue(req)
@@ -3615,6 +3773,18 @@ class Scheduler(
                 filler_seed=recv_req.filler_seed,
             )
             req.tokenizer = self.tokenizer
+            # TODO(dang): This is the legacy abort pattern. We can improve it. It works
+            # as follows:
+            # 1. `set_finish_with_abort` shrinks the prompt to a 1-token dummy list (so
+            # it's cheap) and sets `req.to_finish = FINISH_ABORT`.
+            # 2. `init_req_max_new_tokens` ensures `max_new_tokens` is initialized (not
+            # None) so `PrefillAdder` won't crash when checking token budgets.
+            # 3. `_add_request_to_queue` puts this 1-token dummy request into the
+            # waiting queue.
+            # 4. The scheduler then runs it through a tiny 1-token prfill ->
+            # `process_batch_result()` calls `req.update_finish_state()` ->
+            # consumes `req.to_finish` -> frees KV and streams the `FINISH_ABORT` error
+            # back to the client through the normal output pipeline.
             req.set_finish_with_abort(error_msg)
             self.init_req_max_new_tokens(req)
             self._add_request_to_queue(req)
@@ -3796,6 +3966,17 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        # `logprob_start_len` can affect RadixCache. Suppose the RadixCache already has
+        # all 5,000 tokens of a system prompt cached in GPU KV memory.
+        # - If `return_logprob=False` (or `logprob_start_len == 5000`): SGLang gets a
+        # 4,999-token prefix cache hit and only runs a 1-token prefill forward pass to
+        # sample the next token.
+        # - If the user asks for prompt logprobs (`return_logprob=True` and
+        # `logprob_start_len = 0`): The RadixCache only stores K and V tensors, NOT the
+        # final-layer hidden states or logits! Therefore, to compute the prompt logprobs
+        # from index 0, SGLang must artificially clamp the RadixCache prefix match down
+        # to `logprob_start_len` and recompute the forward pass over the cached tokens
+        # just to regenerate their logits!
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored
             recv_req.logprob_start_len = -1
@@ -4053,6 +4234,11 @@ class Scheduler(
             ):
                 return
             req.time_stats.set_wait_queue_entry_time()
+            # Snapshot the cumulative prefill tokens processed so far, which acts as a
+            # rank-deterministic logical clock, for starvation prevention in HRRN,
+            # shortest-prefill-first, and UniBoost. Unlike wall-clock time, this counter
+            # is identical across TP/CP/PP ranks so queue sorting cannot diverge and
+            # deadlock collectives.
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
             self._prefetch_kvcache(req)
@@ -4090,6 +4276,8 @@ class Scheduler(
     def _set_or_validate_priority(self, req: Req) -> bool:
         """Set the default priority value, or abort the request based on the
         priority scheduling mode."""
+        # If priority scheduling is enabled and a request omits its priority value,
+        # assign it a default one (lowest priority).
         if self.enable_priority_scheduling and req.priority is None:
             if self.schedule_low_priority_values_first:
                 req.priority = sys.maxsize
@@ -4149,6 +4337,8 @@ class Scheduler(
                 req.time_stats.wait_queue_entry_time,
             )
             candidate_req = max(self.waiting_queue, key=key_fn)
+            # If there is some request in the waiting queue that has lower priority than
+            # the current request, abort it instead of this one.
             abort_existing_req = (
                 direction * recv_req.priority < direction * candidate_req.priority
             )
@@ -4170,9 +4360,16 @@ class Scheduler(
         same iteration, or the extend-vs-decode decision splits and the
         collectives hang.
         """
+        # This function looks at the waiting queue and in-flight batches and generate
+        # `AbortReq` instances for timed-out requests.
         aborts: List[AbortReq] = []
 
+        # Abort requests that missed their admission deadlines.
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) > 0:
+            # The variable name `deadline` is misleading. Mathematically, it is a cutoff
+            # timestamp representing the oldest allowed `entry_time`. Any request that
+            # entered the queue earlier than that cutoff has been waiting for more than
+            # `timeout_s`.
             deadline = time.perf_counter() - timeout_s
             for req in self.waiting_queue:
                 entry_time = req.time_stats.wait_queue_entry_time
@@ -4189,9 +4386,11 @@ class Scheduler(
                         )
                     )
 
+        # Abort requests that exceed their timeout limit.
         if (timeout_s := envs.SGLANG_REQ_RUNNING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
             inflight_batches = self._collect_inflight_batches()
+            # We need this set because `running_batch` and `last batch` may overlap.
             seen_rids = set()
             for batch in inflight_batches:
                 if batch is None:
@@ -4203,6 +4402,26 @@ class Scheduler(
                         or req.finished()
                         or req.to_finish is not None
                     ):
+                        # `req.finished()` can be true in both normal and overlap
+                        # scheduling because of the loop order.
+                        # 1. In `process_batch_result` (end of iteration N - 1),
+                        # `req.update_finish_state()` sets `req.finished_reason`, making
+                        # `req.finished() == True`, but it does not remove `req` from
+                        # `self.running_batch.reqs` or `self.last_batch.reqs`.
+                        # 2. At the start of iteration N, `_poll_timeout_aborts` runs
+                        # before `get_next_batch_to_run`, which filters out finished
+                        # requests. Therefore, at the moment `_poll_timeout_aborts()`
+                        # iterates over `self.running_batch` and `self.last_batch`,
+                        # requests that just finished in iteration N-1 are still sitting
+                        # in those batch lists with `req.finished() == True` until
+                        # `filter_batch()` prunes them later in the same iteration.
+                        #
+                        # `req.to_finish` can also be non-None here when a previous
+                        # `request_finish()` (e.g., from `abort_request()`) marked `req`
+                        # for a deferred finish, but its `process_batch_result()` (which
+                        # moves `to_finish` into `finished_reason`) has not run yet
+                        # (e.g., under overlap scheduling, PP, or continuous input
+                        # polling). Skip it so we don't re-emit a duplicate `AbortReq`.
                         continue
                     seen_rids.add(req.rid)
                     if 0 < req.time_stats.forward_entry_time < deadline:
@@ -4359,10 +4578,35 @@ class Scheduler(
         its logprob offset is still accounted).
         Mirrors ``handle_bootstrap_failure``.
         """
+        # Unlike a decode request (which can just set `req.to_finish` and finish after
+        # one step), a chunked prefill doesn't run `update_finish_state()` until its
+        # final chunk. Aborting here at the scheduling boundary stops all remaining
+        # chunks from launching (saving GPU compute and, in PD prefill, preventing
+        # aborted chunks from being transferred).
         req = self._pending_chunked_abort_req
         if req is None:
             return
         if self.chunked_req is not req:
+            # This handles any case where `req` moved out of `self.chunked_reqs` between
+            # `_abort_chunked()` recording `_pending_chunked_abort_req = req` and
+            # `process_pending_chunked_abort()` running at the top of
+            # `get_next_batch_to_run()`. For example:
+            # 1. `AbortReq` + `PauseGeneration(mode="retract")` in the same
+            # `ingest_requests` poll:
+            #   - `AbortReq` runs `_aborts_chunked()`
+            #   - Next in the same `process_input_requests()` loop, pause generation
+            #     retracts `self.chunked_req` out of `self.chunked_reqs` (so
+            #     `self.chunked_req` becomes None).
+            #   - When the engine resumes and calls `get_next_batch_to_run()` ->
+            #   - `process_pending_chunked_abort()`, `self.chunked_req` is None: if
+            #     `req` already finished/freed KV, it drops the marker; if it's now
+            #     sitting in another qeueu, it retries `abort_request()` against its new
+            #     location.
+            # 2. In `event_loop_overlap`, the order is
+            #   - `ingest_requests()` -> `_abort_chunked()`
+            #   - If early batch processing is enabled, `pop_and_process()` runs before
+            #     `get_next_batch_to_run()`. If that result retries or moves `req` out
+
             # Already past chunked prefill; the running-batch abort path handles
             # it. Drop the marker once the request is actually gone.
             if req.finished() or not req.kv.holds_kv:
@@ -4475,11 +4719,31 @@ class Scheduler(
         if self.chunked_req is not None:
             # Move the chunked request out of the batch so that we can merge
             # only finished requests to running_batch.
+            # Because `self.chunked_req` still has remaining chunks to prefill, it is
+            # not ready to enter the decode phase. So we remove it from `last_batch`
+            # before merging the `last_batch` to `running_batch`.
+            # NOTE: "only finished requests" in the comment above means requests that
+            # finished prefill (requests that finished generation completetly are also
+            # filtered out by `filter_batch`).
             reqs_to_exclude.add(self.chunked_req)
 
             # A parked chunk (add_chunked_req found no budget) leaves extend_end
             # at prefix_len: it computed no new KV, so nothing to stash.
+            # `extend_end == prefix_len` means that the chunked request was parked (not
+            # scheduled) in the previous iteration because there was no budget for it.
             if self.chunked_req.extend_end > self.chunked_req.prefix_len:
+                # Checkpoint the newly computed chunk's KV into `tree_cache`, move
+                # `req.lock` onto it (protecting those pages from eviction if the
+                # request is later parked), and advance `prefix_len = extend_end`.
+                # Unlike normal prefill requests (which checkpoint in
+                # `BatchResultProcessor`), a chunked request must checkpoint here before
+                # `get_new_batch_prefill()`: under overlap scheduling, this runs before
+                # the previous step's `process_batch_result()`, and the next chunk
+                # immediately needs the updated `prefix_len` and tree state so
+                # `add_chunked_req()` / `prepare_for_extend()` treats `[0, prefix_len)`
+                # as an already-cached prefix. Normal requests moving to decode don't
+                # need this early because decode only reads `req_to_token_pool` and
+                # `seq_lens`, not `tree_cache` or `prefix_len`.
                 self.stash_chunked_request(self.chunked_req)
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
@@ -4500,6 +4764,18 @@ class Scheduler(
             and last_batch
             and last_batch.forward_mode.is_extend()
         ):
+            # `is_extend()` covers:
+            # 1. Pure `EXTEND`: move newly completed prefill requests into the running
+            #    decode batch (or, if DP attention converted `running_batch` to extend,
+            #    filter it in place and skip the merge since
+            #    `last_batch is running_batch`).
+            # 2. `MIXED`: move both the decode requests back and the newly completed
+            #    prefill requests into the running decode batch. For this to work, when
+            #    scheduling a mixed decode + prefill batch, we clear `running_batch` so
+            #    they can all be restored here.
+            # 3. `TARGET_VERIFY` (speculative decoding): `last_batch is running_batch`,
+            #    so it only filters in place and skips the merge.
+            # 4. `DLLM_EXTEND`: all requests are excluded below so nothing is merged.
             if last_batch.chunked_req is not None:
                 # In the context pipeline parallelism, after the last chunk, the current microbatch still track outdated chunked_req.
                 # We need to discard it.
@@ -4510,20 +4786,34 @@ class Scheduler(
 
             # Filter batch
             last_bs = last_batch.batch_size()
+            # Filter out finished requests in the last batch and compact their
+            # corresponding GPU tensors.
             last_batch.filter_batch(reqs_to_exclude=list(reqs_to_exclude))
             if last_batch.batch_size() < last_bs:
+                # `batch_is_full` is a short-circuit hint for `get_new_batch_prefill()`,
+                # not a strict guarantee that room exists. If any request left
+                # `last_batch`, capacity counted against `running_batch + last_batch`
+                # may have opened up — reset to False so `get_new_batch_prefill()`
+                # re-checks (and sets it back to True if full).
                 running_batch.batch_is_full = False
 
             # Merge the new batch into the running batch. A running batch that
             # DP attention converted to extend is last_batch itself: filtered
             # in place above, nothing to merge.
             if not last_batch.is_empty() and last_batch is not running_batch:
-                # Its prefills start running at the merge; its mixed decode rows
-                # are running already.
+                # Transfer newly-finished prefill requests from `prefill_launched_reqs`
+                # into `running_reqs`. Skip any decode requests folded into a `MIXED`
+                # batch: `mix_with_running()` cleared `running_batch`, but those
+                # requests never left `running_reqs`.
                 move(
                     [req for req in last_batch.reqs if req not in self.running_reqs],
                     self.running_reqs,
                 )
+
+                # If `running_batch` is empty, it holds stale tensors from
+                # `filter_batch`. Overwrite the reference instead of calling
+                # `merge_batch` to avoid concatenating stale GPU tensors and skip
+                # redundant `torch.cat`.
                 if running_batch.is_empty():
                     running_batch = last_batch
                 else:
@@ -4535,6 +4825,23 @@ class Scheduler(
         running_bs = running_batch.batch_size()
         running_batch.filter_batch()
         if running_batch.batch_size() < running_bs:
+            # In non-overlap scheduling mode, prefill-only requests can never slip into
+            # the running decode batch since after its forward pass,
+            # 'process_batch_result_prefill' runs immediately in the same iteration,
+            # extracts the embeddings, and sets the 'finished_reason' field for every
+            # request. On the next iteration, 'filter_batch' filters out these finished
+            # requests, so nothing gets merged into 'running_batch'.
+            # However, in overlap scheduling mode, the scheduler delays processing
+            # result of batch T, so when scheduling batch T + 1, it does not see these
+            # requests as finished, so it moves all requests from last batch into the
+            # running decode batch. Those finished requests are now sitting inside
+            # 'running_batch' like "zombies" as they will never enter
+            # 'update_running_batch' (which is where normal decode requests get filtered
+            # out). If traffic stops ('last_batch is None'), they would sit inside
+            # 'running_batch' forever, making /v1/loads report non-zero
+            # 'num_running_reqs' on an idle server!
+            # Hence, at iteration T + 2, we need to filter out finished prefill-only
+            # requests from iteration T.
             running_batch.batch_is_full = False
 
         # Admission gate: block batches during FLIP_MASK -> RECONFIG (stale expert map).
@@ -4545,6 +4852,9 @@ class Scheduler(
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm(running_batch, staged)
         elif self._should_defer_prefill(running_batch):
+            # After any prefill step, the scheduler can skip prefill for the next N
+            # iterations (configurable) so `running_batch` gets N uninterrupted decode
+            # steps, which protects decode ITL once the batch is large enough.
             new_batch = None
             self._negotiate_prefill_delayer_while_deferring()
         else:
@@ -4608,11 +4918,27 @@ class Scheduler(
         num_held_rows: int = 0,
         admitted_reqs: Sequence[Req] = (),
     ) -> int:
+        # pp_max_micro_batch_size = max_running_requests // pp_size
+        # `pp_budget` is the number of available slots left in a microbatch.
         pp_budget = get_parallel().pp_max_micro_batch_size - running_bs
         # Rows the counted requests may occupy: the free rows, plus the rows that
         # counted requests already hold (a continuing chunk, a session borrow),
         # minus the rows promised to beam members, both of running groups and of
         # leaders already admitted to the prefill being built.
+        # Some requests like a continuing chunked request or a streaming session request
+        # already hold their `req_to_token_pool` row. That row is already subtracted
+        # from the number of available rows in `req_to_token_pool`. Therefore, we don't
+        # need to count it again here.
+        # During prefill, a beam-search request with `beam_width = K` runs as a single
+        # leader and occupies only 1 row in `req_to_token_pool` (`member_rows is None`).
+        # When it transitions to decode, it will immediately claim K-1 more rows for its
+        # beam members. Until those member rows are actually allocated,
+        # `available_size()` still reports them as free, so we subtract those promised
+        # K-1 rows upfront to avoid over-committing the pool.
+
+        # `req_to_token_pool` is a 2D GPU tensor of shape `[max_reqs, max_context_len]`
+        # where each active sequence gets 1 row (`req_pool_idx`) to track its physical
+        # KV cache locations.
         active_batch = running_batch or self.running_batch
         row_budget = max(
             self.req_to_token_pool.available_size()
@@ -4624,6 +4950,31 @@ class Scheduler(
         res = min(pp_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
+            # BUG: `row_budget // beam_width` is overly conservative in mixed normal +
+            # beam batches because it divides the entire `row_budget` by `beam_width`,
+            # implicitly charging every already-admitted request in `can_run_list` as if
+            # it also needed `beam_width` rows (even though `pending_member_rows_of`
+            # already subtracted extra rows for admitted beam requests).
+            #
+            # Example (`available_size = 6`, `running_batch` empty, 4 normal requests
+            # N1..N4 and 1 beam request B1 with `beam_width = 2`):
+            # - If N1..N4 come first, then B1:
+            #   1. N1..N4 have `beam_width = None`, so `res = 6` and all 4 enter
+            #      `can_run_list` (`len = 4`).
+            #   2. For B1 (`beam_width = 2`), `row_budget` is still 6 (N1..N4 have not
+            #      allocated rows yet). `row_budget // 2` gives `res = 3`, so
+            #      `len(can_run_list) >= res` (`4 >= 3`) is True -> B1 is rejected even
+            #      though `4 + 2 = 6` rows fit! (With large `beam_width`, e.g.
+            #      `row_budget = 100, K = 5`, 20 normal reqs reject B1 with 80 free rows.)
+            # - If B1 comes first, then N1..N4:
+            #   1. B1: `len = 0 < 6 // 2 = 3` -> B1 is admitted.
+            #   2. N1..N4: `pending_member_rows_of([B1])` subtracts `2 - 1 = 1`, so
+            #      `row_budget = 5` and `beam_width = None` -> `res = 5` -> all 4 normal
+            #      requests are admitted (5 requests total, 6 rows).
+            #
+            # Fix: reserve only the candidate's `(beam_width - 1)` future member rows
+            # (its 1 leader row is counted by `len(can_run_list)`):
+            #   res = min(res, max(row_budget - (beam_width - 1), 0))
             res = min(res, row_budget // beam_width)
 
         return res
@@ -4722,19 +5073,67 @@ class Scheduler(
 
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
+            # `batch_is_full` is only a cached short-circuit hint normally cleared when
+            # a request leaves `running_batch`. Reset it so `PrefillAdder` can re-check
+            # admission even if no decode request finished:
+            # - `enable_priority_preemption`: a higher-priority waiting request may
+            #   preempt lower-priority decode requests from `running_batch` back to
+            #   `waiting_queue`.
+            # - `is_hybrid_swa`: sliding-window eviction frees SWA KV tokens while
+            #   requests keep decoding, so capacity can open up without batch size
+            #   shrinking.
+            # `PrefillAdder` still verifies the budget and sets `batch_is_full = True`
+            # again if nothing can be admitted.
             running_batch.batch_is_full = False
+
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
+            # `running_batch.batch_is_full` can be set to True while the running batch
+            # is already empty. That happens whenever something outside the running
+            # batch temporarily holds request slots or KV memory:
+            # - Disaggregated Prefill (`disagg_prefill_transfer_queue`): Completed
+            #   prefills sit in the transfer queue holding KV/slots while waiting for
+            #   RDMA transfer to finish, while the running batch is empty.
+            # - Pipeline Parallelism (PP): Other microbatches can occupy
+            #   `req_to_token_pool` slots or KV pages while this microbatch's running
+            #   batch is empty.
+            # - In-flight / deferred KV releases (e.g., overlap / HiCache / UOCR):
+            #   memory can be temporarily full while the running batch has 0 requests.
+            # In those cases, `_get_new_batch_prefill_raw` runs with empty running batch
+            # and sets `running_batch.batch_is_full = True` on that empty batch.
+            # Later, when the external holder finishes and frees its slots/KV, nothing
+            # ever leaves the running batch (because it was already empty!), so none of
+            # the normal `filter_batch` paths would ever clear `batch_is_full`.
             running_batch.batch_is_full = False
 
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
+            # Skip prefill when the running batch is full to let decode finish and free
+            # capacity or `waiting_queue` is empty if an in-progress chunked request
+            # does NOT exists, for two reasons:
+            # 1. `waiting_queue` is empty: once a request starts its first chunk, it is
+            #    moved out of `waiting_queue` into `chunked_reqs`, so `waiting_queue`
+            #    can be empty while `chunked_req` still has chunks left to prefill.
+            # 2. `running_batch.batch_is_full` is True: `chunked_req` was already
+            #    admitted and holds its `req_to_token_pool` slot, so we still need to
+            #    enter and let `adder.add_chunked_req()` schedule its next chunk (or
+            #    park it if KV memory is temporarily full), while `batch_is_full` still
+            #    blocks new requests from `waiting_queue`.
             return None, running_batch
 
         running_bs = len(running_batch.reqs)
         # Skipped during a chunked prefill: that pass must proceed regardless.
+        # `MinFreeSlotsDelayer` prevents the scheduler from constantly interrupting
+        # active decode steps to prefill fresh requests one by one whenever the running
+        # decode batch is operating near its maximum capacity.
+        # Instead of admitting a single new request the moment one decode slot opens up,
+        # it forces the scheduler to wait until at least `min_free_slots` (e.g., 4 or 8
+        # slots) have freed up, and then prefills all of them together in a single
+        # batched pass. We don't want to defer a large decode batch just to run a single
+        # prefill request since doing this will increase the Inter-Token Latency (ITL)
+        # for decode.
         if (
             self.min_free_slots_delayer is not None
             and self.chunked_req is None
@@ -4750,6 +5149,14 @@ class Scheduler(
         num_allocatable_reqs = self.get_num_allocatable_reqs(
             running_bs, running_batch=running_batch
         )
+
+        # This path is only used by Unlimited-OCR v2 model and is a no-op for all other
+        # models. Unlimited-OCR v2 retains `req_to_token_pool` rows for finished
+        # document windows inside `tree_cache.uocr_doc_reuse` so later windows of the
+        # same document can reuse their KV cache.
+        # If those retained document windows occupy all rows in `req_to_token_pool`,
+        # then we can't schedule any new requests. We need to evict these retained
+        # windows so admission doesn't deadlock.
         if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
             if self.get_prefill_adder_class().release_request_slot(
                 self.tree_cache, self.waiting_queue
@@ -4761,6 +5168,15 @@ class Scheduler(
         # A chunked request skips this check: it keeps its req_to_token row across
         # chunks, and under PP it (or a dllm request) may finish in another
         # microbatch, so holding it back here would leak its memory.
+        # There are no free slots for a brand-new request. The only two ways this
+        # prefill pass could still schedule anything are:
+        # 1. There is an in-progress chunked request: since the chunked request already
+        #    owns its `req_to_token_pool` row across chunks, it doesn't need a new slot
+        #    and must continue.
+        # 2. If priority preemption is enabled, `PrefillAdder` can still preempt
+        #    lower-priority decode requests in running decode batch to free slots for
+        #    higher-priorty waiting requests.
+        # When neither applies, nothing can be admitted, so return early.
         if (
             num_allocatable_reqs <= 0
             and self.chunked_req is None
@@ -4794,9 +5210,19 @@ class Scheduler(
             return None, running_batch
 
         # Determine chunked_prefill_size for this batch
+        # Despite its name, `chunked_prefill_size` is the batch-wide compute token
+        # budget for the entire prefill pass, shared by `self.chunked_req`, any waiting
+        # requests admitted behind it, and mixed decode tokens when mixed chunk is
+        # enabled, not just a per-request limit.
         chunked_prefill_size = self.chunked_prefill_size
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+            # The total length of KV already computed or cached for this request so far.
+            # It is the original RadixCache prefix match plus all previous chunks it has
+            # already prefilled.
             history_len = self.chunked_req.prefix_len
+            # `DynamicChunkSizer` uses a profiled quadratic latency model to shrink
+            # `chunked_prefill_size` as `history_len` increases so the whole microbatch
+            # forward pass takes roughly the same execution time.
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
@@ -4807,6 +5233,12 @@ class Scheduler(
         )
         if token_budget is not None:
             # The budget counts prefill tokens; the adder takes the decode rows out.
+            # `PrefillAdder` expects `chunked_prefill_size` and `max_prefill_tokens` to
+            # represent total tokens in the batch (prefill + mixed decode), so it
+            # subtracts `num_mixed_decode_tokens` from both in `PrefillAdder.__init__`.
+            # By contrast, `prefill_token_budget()` returns a budget of prefill tokens
+            # only. So adding `num_mixed_decode_tokens` here to pre-compensate for the
+            # subtraction inside `PrefillAdder.__init__`.
             token_budget += num_mixed_decode_tokens
             chunked_prefill_size = min(chunked_prefill_size, token_budget)
             max_prefill_tokens = min(max_prefill_tokens, token_budget)
@@ -4841,9 +5273,21 @@ class Scheduler(
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
+        # Once a request is chunked, it stays in `self.chunked_reqs` and is always
+        # resumed here first on every subsequent pass until its final chunk fits.
         resumed_req = self.chunked_req
         if resumed_req is not None:
+            # Call `init_next_round_input()` with `tree_cache=None` to skip radix-tree
+            # prefix matching because `stash_chunked_request()` already checkpointed the
+            # previous chunk and advanced `prefix_len`.
             resumed_req.init_next_round_input()
+            # Because `resumed_req` is admitted before requests in `waiting_queue`, it
+            # normally eats the entire `rem_chunk_tokens` budget on every intermediate
+            # chunk while leaving room only on its last chunk. This is desirable under
+            # FCFS/LPM to finish it fast since it already holds KV. However, under
+            # shortest prefill first or UniBoost scheduling policy, cap its chunk to
+            # reserve tokens for shorter waiting requests that rank ahead of it (returns
+            # None for other policies).
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
                 resumed_req,
                 self.waiting_queue,
@@ -4851,8 +5295,13 @@ class Scheduler(
                 self.page_size,
                 processed_tokens=self.processed_tokens_counter,
             )
+            # Return `resumed_req` if more chunks remain (or if parked for lack of
+            # budget), and `None` once all remaining tokens fit in this batch.
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
+                # Remove `resumed_req` from `self.chunked_reqs` (moving ownership to
+                # `self.prefill_launched_reqs`) so it is merged into `running_batch` on
+                # the next iteration.
                 move([resumed_req], self.prefill_launched_reqs)
 
         if self.enable_lora:
@@ -4953,6 +5402,8 @@ class Scheduler(
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req
                 ):
+                    # If priority preemption is enabled, try to evict decode requests to
+                    # make room for higher priority prefill requests.
                     break
 
             if (
@@ -5344,6 +5795,7 @@ class Scheduler(
         """Update the running decoding batch in place; None skips decode this step."""
         initial_bs = batch.batch_size()
 
+        # Filter out finished requests.
         finishing_reqs = self._reqs_finishing_inflight(batch)
         batch.filter_batch(reqs_to_exclude=finishing_reqs)
         if batch.is_empty():
@@ -6272,7 +6724,12 @@ class Scheduler(
         """Advance the shrink FSM ahead of this tick's control-plane broadcast, which is
         a collective too: a survivor reconfiguring a tick late would wedge."""
         if get_exec().moe.elastic_ep_backend is None:
+            # No-op if Elastic EP is disabled.
             return
+
+        # This function runs at the top of each scheduler iteration, before
+        # `ingest_requests`, to keep EP rank scaling synchronized ahead of any
+        # control-plane collective broadcasts.
         model_runner = self.tp_worker.model_runner
         # A callable: only a retiree in DRAIN consults it. A retiree holds none of an
         # idle batch's work, so idle batches do not count against it.
@@ -6838,6 +7295,8 @@ class Scheduler(
         the next schedule."""
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
+                # Defer teardown to `process_pending_chunked_abort` at the next
+                # scheduling boundary.
                 self._pending_chunked_abort_req = chunked_req
 
     def abort_request(self, recv_req: AbortReq):
@@ -6845,6 +7304,8 @@ class Scheduler(
         # mm_receiver.process_waiting_requests; scanning them again here would
         # also hit requests that arrived after this AbortReq.
         for request_list in self.request_lists().values():
+            # Only lists with an abort handler abort requests here; for others (e.g.,
+            # `running_reqs`), this is a no-op.
             request_list.abort(recv_req)
 
         # Delete requests in the running batch
@@ -6854,6 +7315,12 @@ class Scheduler(
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
+
+                # We don't remove a request from the running batch immediately. Instead,
+                # we just record a finish marker here and let it go through the normal
+                # cleanup path. This typically incurs 1 extra forward pass (0 if overlap
+                # early-processes a `last_batch` containing `req`, or 2 under overlap if
+                # `req` is not in `last_batch`).
                 if recv_req.abort_message:
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.request_finish(
@@ -7532,6 +7999,7 @@ def run_scheduler_process(
     load_plugins()
     # Foundry CUDA graph persistence (--cuda-graph-persistence) for this rank.
     activate_foundry(server_args)
+    # 'dp_rank' is the ordinary data-parallel replica rank, not the DP-Attention rank.
     dp_rank = resolve_spawn_dp_rank(dp_rank)
     # Placement is needed before publish(): TP/PP select a WORLD rank;
     # ordinary DP replicas have separate WORLDs and need an explicit DP rank.

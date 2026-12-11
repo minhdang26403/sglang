@@ -24,6 +24,7 @@ from sglang.srt.managers.io_struct import (
     CloseSessionReqInput,
     OpenSessionReqInput,
     OpenSessionReqOutput,
+    SessionParams,
     TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.schedule_batch import Req
@@ -43,8 +44,18 @@ class Session:
         streaming: bool = False,
         timeout: Optional[float] = None,
     ):
+        # No need to check session ID again since the `SessionController` already
+        # rejected open-session request with no session ID. Furthermore, generating a
+        # random session ID here would actually break multi-rank TP/PP since each rank
+        # would generate a different ID. For open-session request, `TokenizerManager`
+        # generates a session ID and broadcasts it (see `tokenizer_control_mixin.py`).
         self.session_id = session_id if session_id is not None else uuid.uuid4().hex
+        # This variable is not used anywhere.
         self.capacity_of_str_len = capacity_of_str_len
+        # Streaming session is an optimization designed for strictly linear, append-only
+        # workloads (like feeding chunks of a live audio/text stream or sequential agent
+        # steps). Therefore, we don't need to keep tree of history or allow modification
+        # in streaming mode.
         self.streaming = streaming
         self.timeout = timeout
         self.last_active_time: float = time.monotonic()
@@ -67,12 +78,18 @@ class Session:
     @staticmethod
     def _strip_bos_token(req: TokenizedGenerateReqInput, tokenizer) -> None:
         """Trim a leading BOS on an appended turn; shift mm offsets to match."""
+        # BOS stands for Beginning of Sentence: <s>, <|begin_of_text|>, <bos>.
         if not (
             tokenizer is not None
             and req.input_ids
             and req.input_ids[0] == tokenizer.bos_token_id
         ):
             return
+        # Since the first turn already contains BOS, we trim the BOS of the second turn:
+        # Turn 1 ("Hello"):           [BOS, "Hello"]
+        # Turn 2 ("What about C++?"): [BOS, "What", "about", "C++", "?"]
+        # Without trimming, the combine sequence would become:
+        # [BOS, "Hello", "Hi there!", BOS, "What", "about", "C++", "?"]
         req.input_ids = req.input_ids[1:]
         if req.mm_inputs:
             for item in req.mm_inputs.mm_items:
@@ -82,6 +99,8 @@ class Session:
                             "mm_item offset starts at 0 (BOS position), "
                             "clamping to 0 after BOS strip"
                         )
+                    # An image placeholder in a prompt spans (start, end) offsets, so we
+                    # need to shift it left by one.
                     item.offsets = [
                         (max(0, s - 1), max(0, e - 1)) for s, e in item.offsets
                     ]
@@ -96,15 +115,26 @@ class Session:
         new input. Returns (input_ids, input_ids_unpadded, carry_fill);
         carry_fill (== the new origin) spares the first fill_ids rebuild.
         """
+        # Due to overlap scheduling and speculative decoding, the engine may generate
+        # some extra trailing tokens past `max_new_tokens`, so we need to trim the
+        # output.
         out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
 
+        # Trim both the padded input and unpadded input to the last committed len to
+        # undo an aborted turn's in-place mutation on the shared array.
+        # REFACTOR: This version is clearer.
         input_ids = last_req.origin_input_ids
+        input_ids_unpadded = last_req.origin_input_ids_unpadded
         del input_ids[self.committed_origin_len :]
-        if last_req.origin_input_ids_unpadded is input_ids:
-            input_ids_unpadded = input_ids
-        else:
-            input_ids_unpadded = last_req.origin_input_ids_unpadded
+        if input_ids_unpadded is not input_ids:
             del input_ids_unpadded[self.committed_unpadded_len :]
+
+        # del input_ids[self.committed_origin_len :]
+        # if last_req.origin_input_ids_unpadded is input_ids:
+        #     input_ids_unpadded = input_ids
+        # else:
+        #     input_ids_unpadded = last_req.origin_input_ids_unpadded
+        #     del input_ids_unpadded[self.committed_unpadded_len :]
 
         carry_fill = last_req.full_untruncated_fill_ids
         if (
@@ -114,9 +144,26 @@ class Session:
         ):
             # Unexpected type or aliased with an origin array (extending it
             # below would double-append): let refresh_fill_ids rebuild.
+            # Not sure how this case can ever happen, but for safety, set `carry_fill`
+            # to None to avoid double append.
             carry_fill = None
         else:
+            # Truncate the array to the last committed len first.
             del carry_fill[self.committed_fill_len :]
+            # `full_untruncated_fill_ids` (`carry_fill`) is NOT updated on every decode
+            # step (decode only appends to `output_ids`); `refresh_fill_ids()` only runs
+            # at prefill admission, retraction, or radix-tree checkpointing. Therefore,
+            # `carry_fill` may be behind `out_tail` by some or all of the previous
+            # turn's output tokens.
+            #
+            # `baked` is the number of output tokens already baked into `carry_fill`.
+            # For example (if `last_req` was retracted after generating [901, 902],
+            # then generated 903 before finishing):
+            # - input_ids = [10, 20, 30]
+            # - carry_fill = [10, 20, 30, 901, 902]
+            # - out_tail = [901, 902, 903]
+            # Here `baked = 2`, so we only extend with `out_tail[2:]` (= [903]).
+            # (If never retracted, `baked = 0` and we extend with all of `out_tail`.)
             baked = len(carry_fill) - len(input_ids)
             if 0 <= baked <= len(out_tail):
                 carry_fill.extend(out_tail[baked:])
@@ -124,20 +171,31 @@ class Session:
             else:
                 carry_fill = None
 
+        # Extend `last_req`'s arrays in place with `out_tail` and this turn's
+        # `new_input_ids`. If this turn later aborts before `finish_req()`,
+        # `committed_origin_len` stays at `last_req`'s length so the next turn's
+        # `del input_ids[self.committed_origin_len :]` trims these uncommitted tokens
+        # back off.
         input_ids.extend(out_tail)
         input_ids.extend(new_input_ids)
         if input_ids_unpadded is not input_ids:
             input_ids_unpadded.extend(out_tail)
             input_ids_unpadded.extend(new_input_ids)
+
+        # When `carry_fill is not None`, it now has the same content as `input_ids`:
+        # `input_ids` stays fixed for the duration of this turn, while `carry_fill`
+        # serves as the mutable `full_untruncated_fill_ids` buffer.
         return input_ids, input_ids_unpadded, carry_fill
 
     @staticmethod
     def _concat_token_arrays(
-        last_req: Req, req: TokenizedGenerateReqInput, session_params
+        last_req: Req, req: TokenizedGenerateReqInput, session_params: SessionParams
     ):
         """Copy-based assembly for non-streaming turns."""
         out_tail = last_req.output_ids[: last_req.sampling_params.max_new_tokens]
 
+        # TODO(dang): Set `input_ids = last_req.origin_input_ids + out_tail` only when
+        # `drop_previous_output` is False.
         input_ids = last_req.origin_input_ids + out_tail
         if session_params.drop_previous_output:
             input_ids = last_req.origin_input_ids[:]
@@ -146,10 +204,23 @@ class Session:
         else:
             input_ids += req.input_ids
 
+        # Check for alias before allocating a new list. When `last_req` has no media,
+        # both point to the same array; if the new turn adds media, `pad_mm_tokens`
+        # later overwrites `origin_input_ids` and leaves `origin_input_ids_unpadded`
+        # intact.
+        if last_req.origin_input_ids_unpadded is last_req.origin_input_ids:
+            return input_ids, input_ids
+
+        # The `last_req` contains multimodal history, so it has a separate copy of input
+        # with placeholder token IDs for media.
         input_ids_unpadded = last_req.origin_input_ids_unpadded + out_tail
         if session_params.drop_previous_output:
             input_ids_unpadded = last_req.origin_input_ids_unpadded[:]
         if session_params.offset and session_params.offset != 0:
+            # `origin_input_ids` and `origin_input_ids_unpadded` always have the same
+            # length and 1-to-1 token positions (`pad_mm_tokens` overwrites media spans
+            # in-place with hash IDs without changing length), so slicing both arrays at
+            # the same `session_params.offset` stays aligned.
             input_ids_unpadded = (
                 input_ids_unpadded[: session_params.offset] + req.input_ids
             )
@@ -181,6 +252,12 @@ class Session:
         elif self.streaming:
             # Streaming sessions: only simple appends allowed; reject otherwise.
             if self._inflight:
+                # Only one turn may run at a time: `_share_token_arrays` mutates
+                # `origin_input_ids` and `full_untruncated_fill_ids` of `last_req` in
+                # place, and every turn borrows the session's single persistent
+                # `SessionSlot` (`req_pool_idx` row + GPU KV pages) and appends KV in
+                # place. Two concurrent turns would race on both the token arrays and
+                # the same GPU KV row.
                 abort = True
                 abort_message = "Streaming session already has an active request."
             elif session_params.drop_previous_output:
@@ -195,6 +272,10 @@ class Session:
                 assert len(self.turns) == 1
                 # Peek (don't pop) the single turn. turns is updated
                 # only in finish_req after the request completes successfully.
+                # Streaming sessions keep only one turn (`Req`), which contains all the
+                # chat history. We don't need multiple turns since we don't support
+                # branching, so we fold each completed turn into the single entry in
+                # `self.turns`.
                 [last_req] = self.turns.values()
         else:
             if session_params.rid is not None:
@@ -216,6 +297,9 @@ class Session:
             # finished, and the committed_* lengths recorded by finish_req let
             # _share_token_arrays trim away tokens appended by an aborted turn.
             # offset / drop_previous_output rewrite history and must copy.
+            # TODO(dang): No need to check for `drop_previous_output` and `offset`. The
+            # above checks already cover this. `committed_origin_len` is updated once a
+            # streaming request finishes.
             can_share_token_arrays = (
                 self.streaming
                 and self.committed_origin_len is not None
@@ -223,6 +307,8 @@ class Session:
                 and not (session_params.offset and session_params.offset != 0)
             )
             if can_share_token_arrays:
+                # Reuse the two input lists and output buffer of the previous request.
+                assert self.committed_origin_len is not None
                 input_ids, input_ids_unpadded, carry_fill = self._share_token_arrays(
                     last_req, req.input_ids
                 )
@@ -231,6 +317,7 @@ class Session:
                     last_req, req, session_params
                 )
         else:
+            # Start a new turn, so use the current prompt as is.
             input_ids = req.input_ids
             input_ids_unpadded = req.input_ids
 
@@ -281,29 +368,46 @@ class Session:
             # An offset can truncate inherited media.
             if not abort and not session_params.offset:
                 new_req.inherit_mm_token_counts(last_req)
+            # When `session_params.offset` is set, skip `inherit_mm_token_counts()` so
+            # truncated media isn't over-counted. However, the actual behavior is
+            # different. Because new request and last request share the exact same
+            # unpruned `MultimodalInputs` object and `compute_mm_token_counts()` only
+            # sums `item.offsets` on `mm_items` (ignoring `origin_input_ids`),
+            # `get_mm_token_counts()` still returns the untruncated counts anyway.
         new_req.tokenizer = tokenizer
         if carry_fill is not None:
             new_req.full_untruncated_fill_ids = carry_fill
 
         if abort:
+            # Set the request's status to abort to let the scheduler handle it.
             new_req.set_finish_with_abort(abort_message)
         elif self.streaming:
             self.last_active_time = time.monotonic()
             # turns is NOT updated here; finish_req() handles it.
+            # Streaming session allows at most one active request at a time.
             self._inflight = True
         else:
+            # Non-streaming mode registers turns eagerly at creation time, whereas
+            # streaming mode registers turns lazily upon successful completion (see
+            # `finish_req`)
             self.last_active_time = time.monotonic()
+            # Note that `session_params.rid` identifies which turn to continue from,
+            # while `req.rid` is the current (new) request ID.
             self.turns[req.rid] = new_req
 
         return new_req
 
     def finish_req(self, req):
         """Update turns after a streaming request finishes successfully."""
+        # This method is exclusively used by streaming sessions.
         self._inflight = False
         if self.turns:
             [prev_req] = self.turns.values()
             prev_req.session = None
             self.turns.clear()
+        # In streaming mode, we defer replacing the previous turn until completion to
+        # guarantee abort safety: if a turn aborts mid-way, `self.turns` still points
+        # to the last completed turn instead of the aborted one.
         self.turns[req.rid] = req
         # Confirm this req's token arrays as the session's rollback point.
         self.committed_origin_len = len(req.origin_input_ids)
@@ -381,12 +485,21 @@ class SessionController:
         seen_mm = set()
         for turn in session.turns.values():
             mm = turn.multimodal_inputs
+            # `turn.multimodal_inputs` stores preprocessed `pixel_values`, audio, video
+            # feature tensors (held in host/GPU RAM, separate from the LLM's KV cache).
+            # Normally, a request frees them as soon as it finishes (via
+            # `_release_mm_inputs()`). Session turns skip that cleanup so later turns
+            # can still re-run the Vision Encoder on Turn 1's images if Turn 1's KV was
+            # ever evicted.
             if mm is not None and id(mm) not in seen_mm:
                 seen_mm.add(id(mm))
                 mm.release_features()
             turn.multimodal_inputs = None
 
+        # Dereference session-tagged KV entries in `UnifiedRadixCache`.
         self.tree_cache.release_radix_session(session_id)
+        # Free the streaming session's persistent `SessionSlot` (`req_to_token_pool` row
+        # and GPU KV pages).
         self.tree_cache.release_session(session_id)
         del self.sessions[session_id]
         log_info_on_rank0(

@@ -288,6 +288,13 @@ class SchedulePolicy:
     ) -> List[Req]:
         """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
+        # Bounded LPM policy is a middle ground between full LPM (Longest Prefix Match)
+        # and FCFS when the waiting queue gets large.
+        # Normally, LPM prefix-matches and sorts the entire `waiting_queue` on every
+        # scheduling step. When the queue gets large, full LPM becomes too expensive on
+        # CPU (and can starve older requests if newer requests keep matching hot
+        # prefixes). Simply failing back to pure FCFS avoids the CPU cost, but throws
+        # away prefix-cache reuse right when the server is under heavy load.
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
@@ -307,6 +314,7 @@ class SchedulePolicy:
                 self._bounded_next_members = []
                 self._bounded_next_selected = False
                 if not self._bounded_members:
+                    # Take the oldest requests from the front of `waiting_queue`.
                     self._bounded_members = (
                         waiting_queue[:BOUNDED_LPM_WINDOW_SIZE]
                         if len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
@@ -359,10 +367,19 @@ class SchedulePolicy:
             and self.tree_cache.supports_fast_match_prefix()
             and get_disagg().disaggregation_mode != "decode"
         ):
+            # Even for cache-agnostic policies, calculating number of matched prefix
+            # tokens is still useful for reporting worker's load (/v1/loads) to the load
+            # balancer. Hence, we will do so if matching prefix is fast.
+            # In PD disaggregation mode, decode node never runs prefill for waiting
+            # requests. It only receives pre-computed KV transfers over RDMA.
+            # Calculating prefill prefix hits on a decode node is meaningless.
             for r in waiting_queue:
                 match_kv_cache(r, self.tree_cache)
 
         if self.policy == CacheAgnosticPolicy.FCFS:
+            # Because new requests are appended in FIFO order, `self.waiting_queue` is
+            # already sorted by arrival time (FCFS) by default. If priority scheduling
+            # is enabled, we sort it by priority and tie-break by arrival time.
             if self.enable_priority_scheduling:
                 SchedulePolicy._sort_by_priority_and_fcfs(
                     waiting_queue, self.priority_sign
@@ -594,6 +611,7 @@ class SchedulePolicy:
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        # This tree is used for each batch, so need to reset it every time we use it.
         self.waiting_queue_radix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
@@ -601,7 +619,12 @@ class SchedulePolicy:
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
+            # This computes `num_matched_prefix_tokens` for each request, which will be
+            # used to sort requests based on its prefix length.
             match_kv_cache(r, self.tree_cache, prefix_ids)
+            # If a request already matched a large number of tokens in the GPU cache, it
+            # is already getting a real cache hit. There is no need to delay it. We only
+            # care about requests that suffered a cache miss or a negligible hit.
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
                 key_ids = prefix_ids[:IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD]
@@ -619,6 +642,10 @@ class SchedulePolicy:
                 )
             )
 
+        # In-batch prefix caching prevents the engine from redundantly computing the
+        # exact same uncached prompt multiple times across concurrent requests. In such
+        # case, we should schedule only one pioneer request first, and temporarily
+        # deprioritize the rest until the pioneer writes the KV cache into GPU VRAM.
         for r, key_ids in candidates:
             extra_key = r.extra_key
             cache_salt = r.cache_salt
@@ -639,8 +666,11 @@ class SchedulePolicy:
                 match_result.device_prefix_len
                 >= IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
             ):
+                # If the prefix match is large enough, delay scheduling this request and
+                # wait for another request to fill the KV cache.
                 temporary_deprioritized.add(r.rid)
             else:
+                # If there is no match or the match is too small, we will schedule it.
                 # Insert with a dummy key
                 self.waiting_queue_radix_tree.insert(
                     InsertParams(
@@ -872,6 +902,11 @@ class SchedulePolicy:
         waiting_queue: List[Req], tree_cache: BasePrefixCache
     ) -> None:
         """Sorts the waiting queue based on a depth-first search weighting."""
+        # `DFS_WEIGHT` is designed to solve a fundamental flaw of greedy prefix matching
+        # (LPM): cache thrashing caused by branch ping-ponging. Instead of sorting
+        # requests strictly by the number of matched tokens in isolation, 'DFS_WEIGHT'
+        # schedules requests by traversing the Radix tree depth-first, always choosing
+        # the branch that serves the largest cluster of waiting requests.
         order = tree_cache.dfs_weight_order([req.last_node for req in waiting_queue])
         waiting_queue[:] = [waiting_queue[index] for index in order]
 
@@ -882,6 +917,9 @@ class SchedulePolicy:
         priority_sign: int,
     ) -> None:
         """Sorts the waiting queue based on the longest output (max_new_tokens). If using priority scheduling, sort by priority first."""
+        # The idea behind this is that we want to move the long output request to the
+        # decode phase as soon as possible. However, 'max_new_tokens' is just a rough
+        # estimate, not a true output count.
         if enable_priority_scheduling:
             waiting_queue.sort(
                 key=lambda x: (
@@ -902,6 +940,9 @@ class SchedulePolicy:
         waiting_queue: List[Req], priority_sign: int
     ) -> None:
         """Sorts the waiting queue based on the request priority then received titmestamp."""
+        # If low value indicates high priority, 'priority_sign = 1' so low value comes
+        # first. If high value indicates high priority, 'priority_sign = -1' so high
+        # value comes first (large negative -> small).
         waiting_queue.sort(
             key=lambda x: (
                 x.priority * priority_sign,
@@ -1144,7 +1185,24 @@ class PrefillAdder:
         self.request_retirer = request_retirer
         # Finished prefills hold KV until decode pulls it (PD prefill).
         self.kv_awaiting_transfer = kv_awaiting_transfer
+        # Dynamic heuristic discount factor (managed by `NewTokenRatioTracker`) applied
+        # to each request's remaining `max_new_tokens` to estimate its future KV demand:
+        # decays down on smooth decode steps (more aggressive admission) and bumps up
+        # after a retraction (more conservative admission).
         self.new_token_ratio = new_token_ratio
+        # Compute / latency budget for this forward pass (user-configured or GPU-tier
+        # defaults, orthogonal to `self.memory_budget` which is the VRAM-probed KV cache
+        # budget). Both `rem_input_tokens` (--max-prefill-tokens) and `rem_chunk_tokens`
+        # (--chunked-prefill-size, or None if disabled) are batch-wide token budgets
+        # shared by all requests in the batch (normal, chunked, and mixed decode), so
+        # `num_mixed_decode_tokens` is subtracted from both:
+        # - Chunked prefill enabled (default): `rem_chunk_tokens <= rem_input_tokens`,
+        #   so `rem_chunk_tokens` is the active cap — whole requests pack into it, and
+        #   the first request that spills past `rem_chunk_tokens` is chunked to top off
+        #   the batch (leaving `rem_input_tokens` redundant).
+        # - Chunked prefill disabled (`rem_chunk_tokens is None`): `rem_input_tokens`
+        #   packs whole requests without chunking (always allowing the first request
+        #   even if it exceeds `rem_input_tokens`).
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
@@ -1165,7 +1223,11 @@ class PrefillAdder:
             self._init_dllm_meta(dllm_config)
 
         if self.rem_chunk_tokens is not None:
+            # Deduct mixed decode tokens from the batch-wide chunked prefill compute
+            # budget so the remaining tokens are available for prefill requests.
             self.rem_chunk_tokens -= num_mixed_decode_tokens
+        # KV cache memory budget across all live requests in GPU VRAM (probed at
+        # startup, orthogonal to the compute budgets above).
         self.memory_budget = create_prefill_budget(
             token_to_kv_pool_allocator,
             tree_cache,
@@ -1190,6 +1252,10 @@ class PrefillAdder:
 
         if running_batch is not None:
             # Estimate the offset in the remaining token space
+            # Seed `total_offset` with the reserved decode headroom of all currently
+            # running decode requests by summing their estimated future token demand.
+            # Newly admitted requests add their own prefill + decode cost later via
+            # `reserve()`.
             self.memory_budget.total_offset += sum(
                 [
                     self._get_running_request_total_token_offset(r)
@@ -1272,6 +1338,9 @@ class PrefillAdder:
     def _get_running_request_total_token_offset(self, req: Req) -> int:
         # Fixed-length requests cannot benefit from the early-EOS estimate.
         ratio = 1.0 if req.sampling_params.ignore_eos else self.new_token_ratio
+        # We don't want the scheduler to be too conservative about future token demand,
+        # i.e., estimate a very large number of output tokens, so we cap the estimate at
+        # `CLIP_MAX_NEW_TOKENS`, which is 4096 by default.
         return beam_decode_budget(
             req,
             min(
@@ -1452,6 +1521,9 @@ class PrefillAdder:
         # TODO(lsyin): check this workaround logic, which only ensures the prefill will not out of memory, and may be too conservative
         raw_extend_input_len = extend_input_len
         rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        # `replay_len` is only non-zero for encoder SWA bounded replay, where some
+        # already-cached tokens must be recomputed to refill a sliding window (so they
+        # cost compute, even though they don't allocate new KV slots).
         compute_charge = (
             raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
         ) + replay_len
@@ -1496,6 +1568,14 @@ class PrefillAdder:
         if is_chunked_continuation:
             # Earlier chunks already accounted for this prefix; do not log
             # it again as prefix-cache hits. KV reservation above keeps it.
+            # Chunk #1 (when the request is first admitted from `waiting_queue` and
+            # sliced) goes through `add_one_req()` -> `_commit_prefill_admission()`,
+            # where `is_chunked_continuation=False`, so its real RadixCache prefix hit
+            # is counted in `log_hit_tokens` once.
+            # Chunk #2, #3, ... go through `_add_chunked_req()`, where
+            # `is_chunked_continuation=True`, zeroing `prefix_len` so neither the
+            # original prefix hit nor the previous chunks get counted again as new cache
+            # hits.
             prefix_len = 0
         self.log_hit_tokens += prefix_len
         self.log_input_tokens += raw_extend_input_len
@@ -1771,6 +1851,7 @@ class PrefillAdder:
         unfinished. Returned but not added, it waits and closes this pass."""
         result = self._add_chunked_req(req)
         if result is req and not any(r is req for r in self.can_run_list):
+            # The chunked request is parked in this pass.
             self.chunked_req_waits = True
         return result
 
@@ -1778,10 +1859,13 @@ class PrefillAdder:
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
+            # Available tokens for this chunk, bounded by both compute and KV memory
+            # budgets.
             _rem_tokens = self.memory_budget.available_chunk_tokens(
                 self.rem_chunk_tokens
             )
             if _rem_tokens is None:
+                # No budget left: park the chunked request for this pass.
                 return req
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
@@ -1809,20 +1893,28 @@ class PrefillAdder:
             )
 
         if self.chunked_req_limit is not None:
+            # This limit is set only when the scheduling policy is shortest prefill
+            # first or UniBoost.
             assert self.chunked_req_limit > 0
             limit = self.chunked_req_limit
             if self.strict_chunk_grid and not self.windows_retire_behind_checkpoints:
                 # A cut below the grid waits: the room kept for shorter
                 # requests must leave the continuation one grid unit.
                 limit = max(limit, self.mamba_chunk_grid)
+            # Cap the budget for this chunked prefill request so that waiting requests
+            # with shorter inputs can be admitted in this batch.
             _rem_tokens = min(_rem_tokens, limit)
 
+        # "candidate" length we would like to prefill in this step if budget allows,
+        # before comparing it against the batch budget to see if it has to be truncated
+        # into another chunk.
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
         prefix_tokens = 0
         if is_cp_sharded_padded():
             # Existing prefix padding can supply part of this chunk's KV rows.
             prefix_tokens = req.prefix_len
+        # This is just a no-op returning `_rem_tokens` for standard `PrefillBudget`.
         _rem_tokens = self.memory_budget.fit_chunk(
             req,
             state_slots=self._state_slots_for_req(req),
@@ -1834,6 +1926,8 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return req
+        # The number of unprefilled tokens for this request is still larger than the
+        # available budget, so we need to chunk it again.
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
@@ -1841,6 +1935,8 @@ class PrefillAdder:
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return req
+        # Extra per-request workspace slots (0 for all standard allocators; only
+        # overridden by HiSparse).
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1868,6 +1964,8 @@ class PrefillAdder:
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
         req.extend_end = req.prefix_len + new_len
+        # The caller of `_add_chunked_req()` needs to check `can_run_list` to figure out
+        # whether the chunked request is added to this batch or not.
         self.can_run_list.append(req)
         self._update_prefill_budget(
             prefix_tokens,
@@ -1887,7 +1985,11 @@ class PrefillAdder:
             # Its window rows behind the chunk are held, as its shape check
             # credits them.
             cached_tokens=req.prefix_len,
+            # Remaining prompt tokens after this chunk (0 on the last chunk).
             unfinished_input_len=cand_extend_input_len - new_len,
+            # Future decode headroom deferred to later passes when truncated (on the
+            # last chunk, decode headroom is passed as `max_new_tokens` above instead,
+            # so this is 0).
             deferred_max_new_tokens=(
                 beam_decode_budget(
                     req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
@@ -1896,8 +1998,13 @@ class PrefillAdder:
                 else 0
             ),
             admitted_chunk_limit=_rem_tokens,
-            # Under a chunk cap, requests are admitted after a chunk cut short;
-            # holding its rest and decode keeps them off the KV later passes need.
+            # Without `chunked_req_limit`, truncation means this chunk already used up
+            # the batch budget, so no waiting requests will be admitted behind it in
+            # this pass (and charging the unfinished rest could drive `remaining_total`
+            # negative and falsely mark the batch full). Only when `chunked_req_limit`
+            # cuts the chunk short can waiting requests still join behind it, so we
+            # reserve its remaining prompt and decode headroom to protect the KV later
+            # passes will need.
             commit_unfinished=truncated and self.chunked_req_limit is not None,
         )
 
@@ -2571,6 +2678,7 @@ class PrefillAdder:
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
+                # Release the budget allocated for a decode request once it is evicted.
                 self.memory_budget.total_offset -= (
                     self._get_running_request_total_token_offset(running_req)
                 )

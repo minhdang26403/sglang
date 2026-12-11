@@ -117,6 +117,15 @@ class PrefillBudget:
         self.page_size = allocator.page_size
         if is_cp_sharded_padded():
             self.page_size *= get_cp_strategy().cp_size
+
+        # We separate memory checking into two distinct horizons:
+        # 1. Immediate Allocation (`current_offset`): Tracks the number of physical KV
+        #    slots that will be written during this forward execution.
+        # 2. Lifetime Headroom Reservation (`total_offset`): Tracks the aggregate token
+        #    reservation across the entire remaining lifetime of all active and newly
+        #    admitted requests.
+        # Both offsets start at `num_mixed_decode_tokens` to account for decode requests
+        # that are mixed in this prefill batch (if applicable).
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
@@ -142,22 +151,35 @@ class PrefillBudget:
         return nullcontext()
 
     def _available_and_evictable(self):
+        # Note: in `UnifiedRadixCache` (used by Mamba), `full_evictable_size()`
+        # delegates to `evictable_size()` (full-attention KV tokens only); the
+        # ternary is a leftover from the older standalone `MambaRadixCache`.
         evictable = (
             self.tree_cache.full_evictable_size()
             if self.tree_cache.supports_mamba()
             else self.tree_cache.evictable_size()
         )
+        # Currently free allocator slots.
         global_available_size = self.allocator.available_size()
         if is_cp_sharded_padded():
+            # Under sharded-padded CP, each GPU holds `1 / cp_size` of each sequence's
+            # KV; multiply by `cp_size` to convert local free slots into global tokens
+            # matching `evictable` and `total/current_offset`.
             global_available_size = from_cp_sharded(global_available_size)
         return global_available_size + evictable
 
     @property
     def remaining_total(self):
+        # Usable KV slots left after reserving both this step's allocations and future
+        # decode headroom for running + already-admitted requests. Used for normal
+        # admission and chunk sizing so new prefill requests don't steal running decode
+        # requests' headroom.
         return self._available_and_evictable() - self.total_offset
 
     @property
     def remaining_current(self):
+        # Usable KV slots left for this forward pass only (ignoring future decode
+        # headroom).
         return self._available_and_evictable() - self.current_offset
 
     @property
@@ -244,6 +266,15 @@ class PrefillBudget:
     ) -> bool:
         """Whether admitting ``paged_input`` rows lets every running request decode
         to its end, fewest-left first (``req_states``), plus ``reserve_tokens`` each."""
+        # Why this starts from `remaining_current` (ignoring `total_offset`) and only
+        # runs for `ignore_eos=True`:
+        # - For `ignore_eos=True`, `tokens_left` is exact (can't discount by
+        #   `new_token_ratio`), so `remaining_total` is overly pessimistic when requests
+        #   finish at staggered times and free their `tokens_occupied`. Simulating
+        #   completions in fewest-left order gives a tighter exact check.
+        # - For normal (`ignore_eos=False`) requests, `max_new_tokens` is a loose upper
+        #   bound (not exact `tokens_left`), so this simulation would be too
+        #   conservative and slower.
         cur_rem_tokens = self.remaining_current - paged_input
         tokens_freed = 0
         for i, (tokens_left, tokens_occupied) in enumerate(req_states):
@@ -260,6 +291,8 @@ class PrefillBudget:
         available_tokens = int(self.remaining_total)
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
+        # Take the miminum of compute budget (`chunk_limit`, user-configurable) and GPU
+        # memory budget (`available_tokens`).
         available = min(
             chunk_limit,
             available_tokens,
@@ -301,17 +334,56 @@ class PrefillBudget:
         does not finish; a budget that commits whole requests always charges
         them, at the chunk limit admission chose (``admitted_chunk_limit``),
         and this one charges them only with ``commit_unfinished``."""
+        # `extend_input_len` is the number of new (uncached) tokens being prefilled in
+        # this step. It excludes `prefix_len` (tokens already cached in KV memory):
+        # - Normal request: `len(origin_input_ids) - prefix_len` (only the uncached
+        #   suffix of the prompt that needs new KV slots).
+        # - Chunked request: the size of this single chunk (`extend_end - prefix_len`),
+        #   not the full prompt and not previously prefilled chunks (those are already
+        #   in `prefix_len` and already allocated in KV).
+        # - Retracted request: `len(origin_input_ids) + len(output_ids) - prefix_len`
+        #   (or one chunk of it if chunked), because `full_untruncated_fill_ids`
+        #   includes both the prompt and previously decoded tokens, so any part that
+        #   wasn't recovered from RadixCache has to be re-prefilled and allocated fresh
+        #   KV slots.
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
+
+        # Immediate KV slots charged for this step:
+        # - `page_size`: conservative 1-page-per-request safety cushion against
+        #   `alloc_extend` OOM / page-boundary fragmentation.
+        # - `extra_tokens`: 0 in the standard case; only non-zero for extra per-shard
+        #   rounding pages (KV page sharding) or per-request slot reserves.
+        # - `state_slots * state_slot_cost`: KV-equivalent cost of recurrent state slots
+        #   for hybrid Mamba / linear-attention models (0 for standard Transformers).
         immediate = (
             extend_input_len
             + self.page_size
             + extra_tokens
             + state_slots * self.state_slot_cost
         )
+
+        # Lifetime headroom reservation: add both this step's `immediate` slots and
+        # `max_new_tokens` (already clipped to `CLIP_MAX_NEW_TOKENS` by `PrefillAdder`,
+        # or 0 on intermediate chunks). Charging `max_new_tokens` during prefill
+        # admission acts as admission control across requests entering in the same batch
+        # so we don't admit dozens of short prompts only to immediately retract them on
+        # decode step 1. Intentionally left unscaled by `new_token_ratio` on the
+        # admission pass to damp sudden traffic bursts (once in `running_batch` next
+        # iteration, their headroom is discounted by `new_token_ratio`).
+        # `max_new_tokens` isn't page-ceiled because the extra `page_size` inside
+        # `immediate` absorbs its rounding slack.
         self.total_offset += immediate + max_new_tokens
+
+        # Immediate step allocation: only the physical KV slots allocated during this
+        # forward pass.
         self.current_offset += immediate
         if commit_unfinished:
-            # Later passes allocate the rest, so only the total carries it.
+            # Reserve KV budget right now for the unfinished remainder of a truncated
+            # chunked request (remaining prompt chunks + future decode headroom). Only
+            # enabled when waiting requests can still be admitted behind this chunk in
+            # the same pass, throttling them so they don't steal the KV later passes
+            # will need. Because those tokens aren't allocated in this pass, only
+            # `total_offset` carries them (not `current_offset`).
             self.total_offset += (
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )

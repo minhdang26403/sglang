@@ -188,6 +188,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     regex: Optional[str] = None
     ebnf: Optional[str] = None
     structural_tag: Optional[str] = None
+    # `ignore_eos = True` tells the engine to ignore EOS (End-of-Sequence) tokens and
+    # stop strings, forcing the request to keep decoding all the way until it reaches
+    # its output token limit.
     ignore_eos: bool = False
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True

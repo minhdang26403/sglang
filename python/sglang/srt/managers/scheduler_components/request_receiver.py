@@ -112,9 +112,10 @@ class SchedulerRequestReceiver:
         if self.scripted_scheduler_hook is not None:
             self.scripted_scheduler_hook.step()
 
-        if self.recv_skipper is not None:
-            if not self.recv_skipper.handle(self.get_last_batch()):
-                return []
+        if self.recv_skipper is not None and not self.recv_skipper.handle(
+            self.get_last_batch()
+        ):
+            return []
 
         recv_reqs = self._recv_and_broadcast(local_reqs)
 
@@ -140,13 +141,18 @@ class SchedulerRequestReceiver:
 
     def _pull_raw_reqs(self) -> Optional[List]:
         if get_parallel().pp_rank == 0:
+            # Pipeline parallel root.
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+                # Leader of the DP group.
                 recv_reqs = []
 
                 # Rust ringbuffer backend: drain the in-process ring fed by the
                 # embedded Rust TokenizerManager instead of a zmq socket. Same
                 # non-blocking, msgpack-decoded contract as the zmq path below.
                 if self.rust_server_mode:
+                    # Call the `drain` method from the Rust server since the Python
+                    # Tokenizer process and IPC sockets are replaced by an embedded Rust
+                    # `TokenizerManager`.
                     recv_reqs.extend(
                         self.recv_from_tokenizer.drain(self.max_recv_per_poll)
                     )
@@ -156,6 +162,9 @@ class SchedulerRequestReceiver:
                     try:
                         if self.recv_limit_reached(len(recv_reqs)):
                             break
+                        # Pull all incoming work and control requests from
+                        # `TokenizerManager` (or `DataParallelController`) via the
+                        # non-blocking ZMQ socket.
                         recv_req = sock_recv(self.recv_from_tokenizer, zmq.NOBLOCK)
                     except zmq.ZMQError:
                         break
@@ -163,12 +172,19 @@ class SchedulerRequestReceiver:
             else:
                 recv_reqs = None
         else:
+            # Pipeline parallel downstream stages.
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
+                # All attention-DP groups share one `world_group.cpu_group`, so within
+                # each PP stage (`tp_size` ranks), each attention-DP group's leader sits
+                # at `tp_rank = dp_offset = attn_dp_rank * attn_cp_size * attn_tp_size`.
+                # Adding `dp_offset` to `pp_rank * tp_size` gives the exact global rank.
                 dp_offset = (
                     get_parallel().attn_dp_rank
                     * get_parallel().attn_cp_size
                     * get_parallel().attn_tp_size
                 )
+                # Use PyTorch Gloo on the host CPU (`world_group.cpu_group`) to transfer
+                # Python request objects from stage P-1 to P.
                 recv_reqs = point_to_point_pyobj(
                     [],
                     get_parallel().pp_rank * get_parallel().tp_size + dp_offset,
@@ -204,8 +220,15 @@ class SchedulerRequestReceiver:
             # instead of the full tp_group.  This avoids an expensive
             # all-ranks gloo sync.
             if is_control_broadcast_local():
+                # Skipping the full TP group broadcast means that each attention-DP
+                # group pulls control messages from its own ZMQ socket independently, so
+                # they can arrive on different iterations.
                 control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs)
             elif get_parallel().tp_size != 1:
+                # Only DP 0 receives control messages from the `DataParallelController`,
+                # so broadcast them to the entire TP group. This guarantees all DP ranks
+                # receive cluster-wide control commands (like weight updates or pause)
+                # on the exact same iteration.
                 tp_group = get_parallel().tp_group
                 control_reqs = broadcast_pyobj(
                     control_reqs,
@@ -216,6 +239,8 @@ class SchedulerRequestReceiver:
             recv_reqs = work_reqs + control_reqs
         else:
             if recv_reqs is not None:
+                # `local_reqs` let other TP ranks know which requests to abort. The
+                # abort decision must be dictated by the leader scheduler.
                 recv_reqs = [*recv_reqs, *local_reqs]
             if get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
@@ -229,6 +254,8 @@ class SchedulerRequestReceiver:
                         recv_reqs, exchange=exchange, tp_group=tp_group
                     )
                 else:
+                    # Broadcast requests to all remaining TP ranks in the group. Each
+                    # scheduler should make identical scheduling decision.
                     recv_reqs = broadcast_pyobj(
                         recv_reqs,
                         tp_group.rank,
@@ -241,6 +268,11 @@ class SchedulerRequestReceiver:
         if not recv_reqs:
             return
 
+        # SGLang uses msgpack for IPC between `TokenizerManager` and `Scheduler`. A few
+        # fields on `TokenizedGenerateReqInput` / `TokenizedEmbeddingReqInput` hold
+        # Python objects that msgpack cannot encode directly (`mm_inputs`,
+        # `positional_embed_overrides`, `time_stats`), so the sender wraps them in
+        # `PickleWrapper` so the outer request stays msgpack-compatible.
         for req in recv_reqs:
             if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
                 req.unwrap_pickle_fields()
@@ -252,6 +284,8 @@ class SchedulerRequestReceiver:
 
     def _apply_mm_receiver(self, recv_reqs: List) -> List:
         # Process MM requests under EPD-disaggregation mode
+        # - MM: Multi-Modal
+        # - EPD: Encoder-Prefill-Decode
         if (
             get_parallel().pp_rank == 0
             and get_disagg().language_only
@@ -345,6 +379,13 @@ class SchedulerRequestReceiver:
                     TokenizedEmbeddingReqInput,
                     BatchTokenizedGenerateReqInput,
                     BatchTokenizedEmbeddingReqInput,
+                    # Treat `AbortReq` as a work request so each attention-DP group
+                    # processes it in FIFO order behind the request on its own ZMQ
+                    # socket. If it went on the control channel while
+                    # `is_control_broadcast_local()` is False, DP 0 would broadcast its
+                    # copy to the entire TP group; due to ZMQ timing across sockets,
+                    # another DP rank could receive the abort before its target request
+                    # arrives and silently drop the abort.
                     AbortReq,
                 ),
             ) or (isinstance(req, FlushCacheReqInput) and req.pp_probe):

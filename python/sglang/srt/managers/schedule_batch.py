@@ -502,12 +502,21 @@ class Req(ReqDllmMixin):
         # Input and output info
         self.rid = rid
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
+        # Prompt token IDs (already expanded to full media patch length by the
+        # multimodal processor before reaching the scheduler). For multimodal requests,
+        # `duplicate_pad_mm_input_ids` / `pad_mm_tokens` later copies this array
+        # (preserving its exact length) and overwrites media spans in-place with unique
+        # per-item hash IDs so different images do not collide in `RadixCache`.
         self.origin_input_ids = origin_input_ids
+        # Same length and 1-to-1 token positions as `origin_input_ids`, but keeps the
+        # original vocabulary/placeholder token IDs before `pad_mm_tokens` overwrites
+        # media spans with hash IDs (used by incremental detokenization and n-gram spec
+        # decode). For text-only requests, this aliases `self.origin_input_ids`.
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded
             if origin_input_ids_unpadded
             else self.origin_input_ids
-        )  # Before image padding
+        )  # Before image hash padding
         # Each decode stage's output ids. Append-only by contract:
         # refresh_fill_ids infers how many output tokens are already in
         # full_untruncated_fill_ids from lengths alone, so in-place rewrites
@@ -515,7 +524,10 @@ class Req(ReqDllmMixin):
         self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
-        # extend_end, never mutates this array's length.
+        # extend_range, never mutates this array's length.
+        # A C-level buffer that holds the entire sequence (`origin_input_ids` +
+        # `output_ids` generated during decode) used by the scheduler during batch
+        # building.
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
@@ -641,8 +653,13 @@ class Req(ReqDllmMixin):
         # on the path to last_node; the next extend starts at prefix_len.
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
+        # The last node representing the longest matched prefix found in device memory.
         self.last_node: Any = None
+        # The last node representing the longest matched prefix found in host memory.
         self.last_host_node: Any = None
+        # The deepest node in the tree matching the request prompt across any tier
+        # (Device, Host L2, or Storage L3). HiCache uses this as the target anchor for
+        # background prefetch pipelines.
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
         self.host_hit_length = 0
@@ -1257,6 +1274,7 @@ class Req(ReqDllmMixin):
         ):
             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
+            # Force recomputation instead of retrieving from KV cache to get logprob.
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.is_dllm():
             # Appended masks and a partial prompt/output block are not reusable
@@ -1481,6 +1499,11 @@ class Req(ReqDllmMixin):
 
     def request_finish(self, reason: BaseFinishReason) -> None:
         """Finish with reason at the request's next commit."""
+        # Only record a pending finish reason here; `update_finish_state` will consume
+        # it and set  `finished_reason` during `process_batch_result`. Setting
+        # `finished_reason` mid-loop would let `filter_batch` drop the request before
+        # `BatchResultProcessor` sends its response and frees KV (and under overlap/PP,
+        # an in-flight forward pass may still be using it).
         self.to_finish = reason
 
     def request_discard(self, reason: FINISH_ABORT) -> None:
@@ -2065,6 +2088,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
     # Batched arguments to model runner
+    # This tensor contains the token IDs to be forwarded in the current step. This field
+    # is only set for DECODE batch.
     input_ids: torch.Tensor = None  # shape: [b], int64
     # Staging consumed by resolve_forward_inputs (prefill H2D / mixed gather).
     prefill_input_ids_cpu: Optional[torch.Tensor] = None
@@ -2090,7 +2115,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     engram_staged_rows: Optional[StagedRows] = None
     encoder_swa_reset: Optional[List[bool]] = None
 
+    # The row indices in 'req_to_token_pool' (the page table mapping each request to its
+    # KV cache tokens).
     req_pool_indices: torch.Tensor = None  # shape: [b], int64
+    # Current sequence lengths of each surviving request.
     seq_lens: torch.Tensor = None  # shape: [b], int64
 
     # The original sequence lengths, Qwen-1M related
@@ -3390,10 +3418,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 and self.reqs[i] not in reqs_to_exclude
             ]
 
+        # No need to check for `None` again here.
         if keep_indices is None or len(keep_indices) == 0:
             # Filter out all requests. Stale tensors are left as-is: is_empty()
             # keys off reqs, so callers drop the batch before a forward reads them.
+            # Setting `self.reqs` to an empty list is enough since `batch.is_empty()`
+            # checks `len(self.reqs)`. `last_batch` is dropped at the end of the step,
+            # while an emptied `running_batch` stays referenced until the next non-empty
+            # prefill batch overwrites it once replaced, Python's GC frees the old
+            # object and its stale tensors.
             self.reqs = []
+            # Defensive cleanup: nothing in `scheduler.py` reads these on an empty
+            # batch, since callers check `is_empty()` and overwrite it rather than
+            # merging into it.
             self.return_hidden_states = False
             self.return_hidden_states_mode = CaptureHiddenMode.NULL
             return
@@ -3402,6 +3439,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # No need to filter
             return
 
+        # Allocate a page-locked (pinned) host buffer (when supported by `self.device`),
+        # copy `keep_indices` into it, allocate an uninitialized GPU buffer, and enqueue
+        # a `cudaMemcpyAsync` (H2D DMA transfer) onto the current CUDA stream.
+        # `pin_memory=True` is required for `non_blocking=True` to actually avoid
+        # stalling the CPU: with pageable host memory, `cudaMemcpyAsync` must first
+        # synchronize on the CPU so the buffer isn't modified mid-copy, whereas pinned
+        # memory lets the GPU DMA engine read asynchronously and return
+        # `keep_indices_device` immediately without waiting for the PCIe transfer.
         keep_indices_device = torch.tensor(
             keep_indices,
             dtype=torch.int64,
@@ -3415,10 +3460,23 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.reqs = [self.reqs[i] for i in keep_indices]
         if self.multimodal_inputs is not None:
             self.multimodal_inputs = [self.multimodal_inputs[i] for i in keep_indices]
+
+        # At this point, the `keep_indices_device` may not be fully materialized on the
+        # GPU yet. To dispatch `tensor[index_tensor]`, PyTorch only needs the metadata
+        # of `keep_indices_device` (its shape, stride, dtype, and GPU pointer), all of
+        # which already exist on the CPU! It does not inspect the integer values inside
+        # the GPU memory.
+        # PyTorch allocates the output GPU tensor and enqueues an asynchronous
+        # index_select / gather CUDA kernel onto the exact same CUDA stream, right
+        # behind the `cudaMemcpyAsync` command.
         self.req_pool_indices = self.req_pool_indices[keep_indices_device]
         self.req_pool_indices_cpu = self.req_pool_indices_cpu[keep_indices]
         self.seq_lens = self.seq_lens[keep_indices_device]
         self.orig_seq_lens = self.orig_seq_lens[keep_indices_device]
+
+        # `out_cache_loc` holds the physical KV cache slots written in the previous
+        # forward pass. The next forward pass will allocate new KV cache slots anyway,
+        # so slicing the old ones is wasted work.
         self.out_cache_loc = None
         # Sum is recomputed lazily by ForwardBatch.init_new.
         self.seq_lens_sum = None
@@ -3455,6 +3513,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.return_hidden_states = self.return_hidden_states_mode.need_capture()
 
         if self.spec_info:
+            # If speculative decoding is active, slices the per-request draft token
+            # trees and hidden states to match the surviving requests.
             self.spec_info.filter_batch(
                 new_indices=keep_indices_device,
                 new_indices_cpu=keep_indices,

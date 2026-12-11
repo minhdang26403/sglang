@@ -312,6 +312,20 @@ def create_prefill_budget(
     allocator, tree_cache: Optional[BasePrefixCache], *, num_mixed_decode_tokens=0
 ):
     """The prefill admission budget over ``allocator`` and ``tree_cache``."""
+    # Polymorphic factory that hides KV pool layout and model-specific memory pricing
+    # behind one uniform budget interface for `PrefillAdder`.
+    # `discipline(allocator)` dispatches on how physical VRAM is partitioned:
+    # - `_SHARED_MEMORY` (unified backing pool shared by heterogeneous sub-pools, e.g.,
+    #   full + SWA + Mamba): returns `ChainPrefillBudget`, which prices all sub-pools
+    #   jointly against one VRAM ceiling so they cannot double-count shared free space.
+    # - `_OWN_POOLS` (dedicated, statically partitioned pools): delegates to
+    #   `allocator.create_prefill_budget(...)`:
+    #   - Standard full-attention (Llama, Qwen, DeepSeek-V3): `PrefillBudget`
+    #     (`allocator/base.py`) — single flat KV pool, O(L) growth.
+    #   - Hybrid SWA (e.g., Gemma): `SWAPrefillBudget` (`allocator/swa.py`) — separate
+    #     full + sliding-window pools; may shrink `chunk_limit` to fit the window pool.
+    #   - HiSparse (sparse attention): custom override (`allocator/hisparse.py`) —
+    #     prices host full-KV capacity alongside bounded GPU hot-buffer slots.
     return discipline(allocator).create_prefill_budget(
         allocator, tree_cache, num_mixed_decode_tokens
     )

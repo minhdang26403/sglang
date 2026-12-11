@@ -79,10 +79,20 @@ class ShortestPrefillLoadScaling(msgspec.Struct, frozen=True, kw_only=True):
         """Prefill tokens one batch may carry, or None for no cap. Rounded down to
         the page and the chunk alignment, at least one of them: a chunk below the
         alignment truncates to zero tokens."""
+        # Exponentially scale the prefill batch budget with queue backlog:
+        # - Light load (backlog ≈ 0): small budget (`budget_min_tokens`, default 1/8 of
+        #   `chunked_prefill_size`) so prefill chunks stay short — lowering
+        #   short-request TTFT (new short arrivals jump in on the next step instead of
+        #   waiting behind a full chunk) and decode ITL (when mixed chunking or
+        #   interleaving decode steps between prefill chunks is enabled).
+        # - Growing load: budget doubles every `budget_doubling_tokens` of backlog until
+        #   `backlog >= budget_full_backlog`, where we return None (no cap -> full
+        #   `chunked_prefill_size` for max throughput).
         if backlog >= self.budget_full_backlog:
             return None
         budget = int(
             self.budget_min_tokens * 2.0 ** (backlog / self.budget_doubling_tokens)
         )
+        # Floor to a multiple of both `page_size` and `align` (at least 1 unit).
         unit = page_size if align is None else math.lcm(page_size, align)
         return max(unit, budget // unit * unit)

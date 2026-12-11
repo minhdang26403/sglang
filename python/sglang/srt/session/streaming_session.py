@@ -38,6 +38,10 @@ class SessionSlot:
     virtual_node: _VirtualNode = field(default_factory=_VirtualNode)
 
     # KV pool state
+    # To avoid radix-tree insert/lookup and row-reallocation overhead on every append,
+    # the session owns one persistent `SessionSlot` (`ReqKvInfo`) - a single
+    # `req_to_token_pool` row and its attached GPU KV pages / Mamba state - from turn 1
+    # until the session closes.
     kv: ReqKvInfo = field(default_factory=ReqKvInfo)
 
     # Tree lock on the session's tree-owned prefix.

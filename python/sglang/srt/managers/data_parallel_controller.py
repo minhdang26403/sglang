@@ -229,6 +229,8 @@ class DataParallelController:
             f"--dp ({self.launch_dp_size})."
         )
 
+        # Track whether a worker slot has physically booted, joined the cluster,
+        # and had its IPC/TCP communication channels established.
         self.dp_active: list[bool] = [True] * self.launch_dp_size + [False] * (
             self.max_dp_size - self.launch_dp_size
         )
@@ -248,6 +250,8 @@ class DataParallelController:
         # Launch data parallel workers
         self.scheduler_procs = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
+        # Track whether an admitted worker is currently healthy and capable of executing
+        # forward passes right now.
         self.status: list[bool] = list(self.dp_active)
         self._active_workers: list[int] = list(range(self.launch_dp_size))
         self._active_count_cache: int = self.launch_dp_size
@@ -261,6 +265,12 @@ class DataParallelController:
             # within its own attn_tp_group instead of the full tp_group.
             # Otherwise fall back to the original behaviour: send to only the
             # first leader, which then broadcasts over the full tp_group.
+            # NOTE (dang): `tp_size` is in GPU/TP-rank units, whereas
+            # `self._active_workers` is a list of DP-group leaders
+            # (len == attn_dp_size). Slicing `_active_workers[::tp_size]` only works
+            # because `tp_size >= attn_dp_size` collapses it to `_active_workers[:1]`.
+            # Could replace `control_message_step` with a simple boolean choosing
+            # `_active_workers` vs `_active_workers[:1]`.
             self.control_message_step = (
                 1 if is_control_broadcast_local() else get_parallel().tp_size
             )
@@ -298,6 +308,8 @@ class DataParallelController:
                 self._send_to_worker(i, obj)
 
     def send_control_message(self, obj):
+        # Every worker is an attention DP group leader. With step=1, we slice all active
+        # DP slots: [DP 0, DP 1, DP 2, DP 3].
         for i in self._active_workers[:: self.control_message_step]:
             if self.workers[i] is not None:
                 self._send_to_worker(i, obj)
@@ -339,6 +351,8 @@ class DataParallelController:
                 f"[Elastic EP] add_elastic_workers: slot {slot} was not "
                 f"pre-bound at launch; expected a primary-bound PUSH socket."
             )
+            # dp_active list is only updated once when an elastic worker joins
+            # the cluster.
             self.dp_active[slot] = True
             self.status[slot] = True
 
@@ -389,6 +403,8 @@ class DataParallelController:
         ]
 
     def _refresh_active_workers(self) -> None:
+        # dense index list of all workers that are currently eligible to
+        # receive traffic
         self._active_workers = [
             i for i, active in enumerate(self.dp_active) if active and self.status[i]
         ]
@@ -467,6 +483,14 @@ class DataParallelController:
                 (ProfileReq, self.send_to_all_workers),
                 # A scheduler ignores an abort for a rid it has not received yet,
                 # so every DP rank gets the abort on the socket its requests use.
+                # Previously, `AbortReq` fell through the fall back
+                # `send_control_message`:
+                # - When `is_control_broadcast_local()` was True, DPC sent `AbortReq` to
+                # every DP leader's own socket and each leader broadcast it locally ->
+                # FIFO order preserved, worked.
+                # - When `is_control_broadcast_local()` was False, DPC sent `AbortReq`
+                # only to DP 0, which broadcast it across the full `tp_group` -> broke
+                # FIFO ordering for DP 1..N-1 and could silently drop aborts.
                 (AbortReq, self.send_to_all_workers),
                 (ActiveRanksOutput, self.update_active_ranks),
                 (ElasticScaleUpdateReq, self._dispatch_elastic_scale_update),
@@ -482,6 +506,9 @@ class DataParallelController:
         threads = []
         sockets = []
         ready_events = []
+        # This code only works for one node. If we enable `DataParallelController` for
+        # multiple nodes, each node will spawn its own separate DP replicas, which means
+        # that we have up to `num_nodes * num_dp_ranks` replicas.
         for dp_rank in range(get_parallel().num_dp_ranks):
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
@@ -508,6 +535,8 @@ class DataParallelController:
             )
 
             if get_parallel().node_rank == 0:
+                # Since SGLang only supports vanilla DP on single node, this code
+                # always runs since `node_rank` is always 0.
                 self.workers[dp_rank] = get_zmq_socket(
                     self.context,
                     zmq.PUSH,
@@ -559,6 +588,8 @@ class DataParallelController:
         """
         is_joiner = get_exec().moe.is_ep_offset_joiner
         if get_parallel().dist_init_addr is None or is_joiner:
+            # TODO: delete `is_joiner` here. It's wrong for the elastic EP joiner to use
+            # 127.0.0.1.
             na = NetworkAddress(
                 get_serving().host or "127.0.0.1",
                 get_serving().port + DP_ATTENTION_HANDSHAKE_PORT_DELTA,
@@ -613,9 +644,16 @@ class DataParallelController:
             logger.debug("Worker port broadcast completed")
             return worker_ports
         finally:
+            # This `finally` block runs before this function exits in any case,
+            # normal or abnormal.
             if get_exec().moe.elastic_ep_backend is None:
+                # If the cluster is in static mode, close the rep_socket after
+                # broadcasting worker ports to all other nodes.
                 rep_socket.close()
             else:
+                # Elastic EP Cluster: hands the open rep_socket over to a
+                # dedicated background daemon thread to publish the pre-bound
+                # worker-port list.
                 threading.Thread(
                     target=self._reply_ports_as_server,
                     args=(rep_socket, handshake),
@@ -673,8 +711,11 @@ class DataParallelController:
         self, server_args: ServerArgs, port_args: PortArgs
     ):
         if get_parallel().dist_init_addr is None:
+            # Single node DP attention only
             bind_host = "127.0.0.1"
         else:
+            # For multi-node DP attention, we pass in the address of the master
+            # node that is known to other node.
             bind_host = NetworkAddress.parse(get_parallel().dist_init_addr).host
 
         worker_ports = []
@@ -809,17 +850,19 @@ class DataParallelController:
                     + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                 )
                 # Derive the child's EP rank for its display label.
-                moe_ep_rank = (
-                    tp_rank
-                    % (get_parallel().tp_size // get_parallel().moe_dp_size)
-                    // (
-                        get_parallel().tp_size
-                        // get_parallel().moe_dp_size
-                        // get_parallel().ep_size
-                    )
-                )
+                # moe_size is the number of ranks in one MoE Data Parallel replica.
+                moe_size = get_parallel().tp_size // get_parallel().moe_dp_size
+                # moe_tp_size is the number of GPUs sharing one individual expert.
+                moe_tp_size = moe_size // get_parallel().ep_size
+                # (tp_rank % moe_size) removes the MoE-DP replica offset, mapping the
+                # global TP rank to its local index inside its MoE replica group.
+                # divides by moe_tp_size to extract which expert this GPU owns.
+                moe_ep_rank = tp_rank % moe_size // moe_tp_size
 
                 # Scheduler internals use local ranks; logs use global ranks.
+                # Since SGLang supports elastic MoE scaling, we use `offset` to
+                # shift the display labels into a contiguous global range while
+                # leaving local mathematical indices untouched.
                 offset = get_parallel().ep_join_rank_offset
                 dp_offset = physical_ep_rank_to_dp_rank(offset, self.attn_replica_size)
                 display_tp_rank = tp_rank + offset
@@ -1070,6 +1113,8 @@ def run_data_parallel_controller_process(
             **controller.get_init_info(),
             SCHEDULER_PIDS_ARG: scheduler_pids,
         }
+
+        # When we reach here, all scheduler processes should be initialized.
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
         if get_parallel().node_rank == 0 and not get_exec().moe.is_ep_offset_joiner:

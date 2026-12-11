@@ -38,6 +38,8 @@ class PollBasedBarrier:
             torch.distributed.ReduceOp.MIN,
             group=get_parallel().world_group.cpu_group,
         )
+        # Since we use `ReduceOp.MIN`, `global_arrived` will be `True` only if all ranks
+        # have arrived.
         global_arrived, globally_idle, globally_sleepable = votes.tolist()
         self.global_pending = not globally_idle
         self.global_polling = not globally_sleepable

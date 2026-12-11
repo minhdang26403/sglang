@@ -301,6 +301,10 @@ class BeamCoordinator(msgspec.Struct, kw_only=True):
         """pending_member_rows over a request list, e.g. the prefill being built."""
         if self._num_live_groups == 0:
             return 0
+
+        # Every unspawned beam group currently sitting in running_batch has already
+        # claimed 1 row, and will imminently claim beam_width - 1 more rows when decode
+        # starts.
         return sum(
             r.beam_group.beam_width - 1
             for r in reqs
