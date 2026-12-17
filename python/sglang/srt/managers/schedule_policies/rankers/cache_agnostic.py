@@ -32,6 +32,12 @@ class FcfsRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
+        # New requests are appended in FIFO order, so `waiting_queue` is already sorted
+        # by arrival time. Only re-sort when priority scheduling is enabled
+        # (tie-breaking by arrival time).
+        # If low value indicates high priority, `priority_sign = 1` so low value comes
+        # first. If high value indicates high priority, `priority_sign = -1` so high
+        # value comes first (large negative -> small).
         if self.priority_sign is not None:
             waiting_queue.sort(
                 key=lambda x: (
@@ -56,6 +62,9 @@ class LofRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
+        # The idea behind this is that we want to move the long output request to the
+        # decode phase as soon as possible. However, `max_new_tokens` is just a rough
+        # estimate, not a true output count.
         if self.priority_sign is not None:
             waiting_queue.sort(
                 key=lambda x: (

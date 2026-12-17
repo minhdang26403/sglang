@@ -78,6 +78,10 @@ def decode_alloc_targets(reqs, *, page_size: int):
     num_new_tokens = 0
     for i, r in enumerate(reqs):
         allocated = r.kv.kv_allocated_len
+        # Round the target up to a whole `page_size` multiple, and take `max` with
+        # `allocated` so it never shrinks when a previous speculative step already
+        # pre-allocated draft slots past `kv_committed_len + ahead` (in which case
+        # `target - allocated == 0`).
         target = max(
             allocated,
             (r.kv.kv_committed_len + ahead + page_size - 1) // page_size * page_size,

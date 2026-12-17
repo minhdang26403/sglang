@@ -158,7 +158,14 @@ class ReqKvInfo:
     # This request already inserted [0, here) into the tree; later inserts count
     # a hit only on the nodes past it, so a request counts each node once.
     cache_inserted_len: int = 0
+    # The number of tokens with real, committed KV content.
     kv_committed_len: int = 0  # KV content committed up to here, <= kv_allocated_len
+    # The number of logical token slots assigned in `req_to_token_pool` for this request
+    # (NOT necessarily page-aligned: prefill sets it to `extend_end` and non-spec decode
+    # increments both fields by 1, reusing the tail of the last physical page).
+    # `kv_allocated_len` runs ahead of `kv_committed_len` mainly in speculative decoding
+    # (pre-allocating page-aligned draft slots before verification commits them) and PD
+    # preallocation (`allocate_prealloc` before `commit_prealloc`).
     kv_allocated_len: int = 0
 
     # Each window's slots in [window_dead_lo(page_size), get_evicted_seqlen(its
@@ -377,7 +384,16 @@ class Req(ReqDllmMixin):
         # Input and output info
         self.rid = rid
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
+        # Input token IDs (already expanded to full media patch length by the multimodal
+        # processor before reaching the scheduler). For multimodal requests,
+        # `duplicate_pad_mm_input_ids` / `pad_mm_tokens` later copies this array
+        # (preserving its exact length) and overwrites media spans in-place with unique
+        # per-item hash IDs so different images do not collide in `RadixCache`.
         self.origin_input_ids = origin_input_ids
+        # Same length and 1-to-1 token positions as `origin_input_ids`, but keeps the
+        # original vocabulary/placeholder token IDs before `pad_mm_tokens` overwrites
+        # media spans with hash IDs (used by incremental detokenization and n-gram spec
+        # decode). For text-only requests, this aliases `self.origin_input_ids`.
         self.origin_input_ids_unpadded = (
             origin_input_ids_unpadded
             if origin_input_ids_unpadded
@@ -391,6 +407,9 @@ class Req(ReqDllmMixin):
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
         # extend_end, never mutates this array's length.
+        # A C-level buffer that holds the entire sequence (`origin_input_ids` +
+        # `output_ids` generated during decode) used by the scheduler during batch
+        # building.
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
@@ -538,8 +557,13 @@ class Req(ReqDllmMixin):
         # on the path to last_node; the next extend starts at prefix_len.
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
+        # The last node representing the longest matched prefix found in device memory.
         self.last_node: Any = None
+        # The last node representing the longest matched prefix found in host memory.
         self.last_host_node: Any = None
+        # The deepest node in the tree matching the request prompt across any tier
+        # (Device, Host L2, or Storage L3). HiCache uses this as the target anchor for
+        # background prefetch pipelines.
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
         self.host_hit_length = 0
@@ -843,6 +867,13 @@ class Req(ReqDllmMixin):
     @property
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
+        # In PD disaggregation, a rebootstrap is how a decode node recovers a retracted
+        # request without host KV backup: it asks a prefill node to recompute the KV
+        # (and transfer it back over RDMA), sending only the token IDs (
+        # `origin_input_ids + output_ids`).
+        # A rebootstrap only carries token IDs alone, not images/audio/video, not raw
+        # `input_embeds`, and not `positional_embed_overrides`. Therefore, a request
+        # can't be resumed if it has any of these three, so it must be aborted instead.
         return (
             self.multimodal_inputs is None
             and self.input_embeds is None
@@ -855,6 +886,18 @@ class Req(ReqDllmMixin):
     def resumable_by_reprefill(self) -> bool:
         """input_embeds cover only the prompt, so a re-prefill restarts the
         generation; that is invisible until output has been sent."""
+        # For normal requests (`input_embeds is None`), re-prefill just concatenates
+        # `origin_input_ids + output_ids` to rebuild KV and continue decoding from where
+        # it left off, so it's always resumable.
+        # For `input_embeds` request, the prompt was passed as raw embedding tensors
+        # instead of token IDs, and `input_embeds` only covers the prompt (not the newly
+        # generated `output_ids`), so re-prefilling it has to discard `output_ids` and
+        # restart generation from token 0:
+        # - `send_token_offset = 0`: nothing has been streamed to the client yet, so
+        #   silently restarting generation is invisible to the user -> resumable.
+        # - `send_token_offset > 0`: tokens were already streamed to the client, so
+        #   restarting from scratch would corrupt what the client already received ->
+        #   must abort.
         return self.input_embeds is None or self.send_token_offset == 0
 
     @property
@@ -1140,6 +1183,10 @@ class Req(ReqDllmMixin):
             self.full_untruncated_fill_ids is not self.origin_input_ids
             and 0 <= n_have_output <= len(self.output_ids)
         ):
+            # Fast path: `full_untruncated_fill_ids` already holds `origin_input_ids`
+            # plus the first `n_have_output` output tokens. Append only the newly
+            # generated tokens in place instead of copying the whole prompt. The alias
+            # check is just a defensive guard, not sure how it can happen.
             self.full_untruncated_fill_ids.extend(self.output_ids[n_have_output:])
         else:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
@@ -1239,6 +1286,7 @@ class Req(ReqDllmMixin):
         ):
             max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
+            # Force recomputation instead of retrieving from KV cache to get logprob.
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
@@ -1368,10 +1416,14 @@ class Req(ReqDllmMixin):
         return len(self.output_ids)
 
     def _check_str_based_finish(self, new_accepted_len: int = 1):
+        # Check whether the newly generated output matches any user-configured stop
+        # strings or stop regexes.
         if (
             len(self.sampling_params.stop_strs) > 0
             or len(self.sampling_params.stop_regex_strs) > 0
         ):
+            # Decode a short suffix of tokens wide enough to catch any stop string
+            # spanning the newly accepted tokens.
             tail_str = self.tail_str(new_accepted_len)
 
             # Check stop strings
@@ -1437,6 +1489,9 @@ class Req(ReqDllmMixin):
                 self.vocab_size is not None and token_id >= self.vocab_size
             ):
                 offset = len(self.output_ids) - len(new_accepted_tokens) + i
+                # Replace an out-of-range token with a valid stop/EOS token (EOS takes
+                # precedence if both exist) so that `DetokenizerManager` can decode this
+                # without any error.
                 if self.sampling_params.stop_token_ids:
                     self.output_ids[offset] = next(
                         iter(self.sampling_params.stop_token_ids)
@@ -1466,6 +1521,11 @@ class Req(ReqDllmMixin):
 
     def request_finish(self, reason: BaseFinishReason) -> None:
         """Finish with reason at the request's next commit."""
+        # Only record a pending finish reason here; `update_finish_state` will consume
+        # it and set `finished_reason` during `process_batch_result`. Setting
+        # `finished_reason` mid-loop would let `filter_batch` drop the request before
+        # `BatchResultProcessor` sends its response and frees KV (and under overlap/PP,
+        # an in-flight forward pass may still be using it).
         self.to_finish = reason
 
     def request_discard(self, reason: FINISH_ABORT) -> None:
@@ -1491,16 +1551,29 @@ class Req(ReqDllmMixin):
             self.to_finish = None
             return
 
+        # - `new_accepted_len == 0`: no new tokens appended (e.g., discarding output or
+        #   a grammar-rejected step). Callers passing `0` must set `to_finish` first so
+        #   the early return above triggers (avoiding Python's `list[-0:]` slicing the
+        #   entire list); in that case the `0` is purely semantic since it's never read.
+        # - `new_accepted_len == 1`: standard autoregressive prefill or decode.
+        # - `new_accepted_len > 1`: speculative decoding (multiple accepted draft tokens
+        #   + 1 bonus token in one verify step), or dLLM block decoding.
         new_accepted_tokens = self.output_ids[-new_accepted_len:]
 
         # Sanitize out-of-range / NaN token ids before any decode.
         if self._check_vocab_boundary_finish(new_accepted_tokens):
+            # If the request exceeds its maximum len, its NaN token error is be
+            # overwritten.
             self._cap_finished_len_at_max_new_tokens()
             return
 
         # Stop string beats EOS/stop-token matched in the same step (speculative
         # decoding can accept >1 token): token-based would trim only the last
         # token and leak the stop string.
+        # E.g., with `stop_str="END"` and spec-accepted `[tok8, "END", tok10, <EOS>]`,
+        # checking EOS first would stop at `<EOS>` and leak `"END"` + `tok10`. Checking
+        # stop string first stops at `"END"` (and `_cap_finished_len_at_max_new_tokens`
+        # still clamps to `max_new_tokens` if `"END"` landed past the cap).
         if self._check_str_based_finish(new_accepted_len):
             self._cap_finished_len_at_max_new_tokens()
             return
@@ -1509,6 +1582,15 @@ class Req(ReqDllmMixin):
         # run can cross max_new_tokens in the very step the EOS lands, and a
         # length-first finish would keep the over-accepted tokens after the EOS
         # (up to the cap) in the emitted output.
+        # Emitted output never exceeds `max_new_tokens`, even though `output_ids` can
+        # briefly overshoot it in one spec step. E.g., if `max_new_tokens=10`,
+        # `len(output_ids)` was 7, and spec accepts 5 tokens
+        # `[tok8, <EOS>, tok10, tok11, tok12]`:
+        # - Checking length first would set `finished_len=10` and leak `tok10` after
+        #   `<EOS>`.
+        # - Checking EOS first sets `finished_len=9`.
+        # - If `<EOS>` instead landed at #11, `_cap_finished_len_at_max_new_tokens`
+        #   clamps it back to `finished_len=10`.
         if self._check_token_based_finish(new_accepted_tokens):
             self._cap_finished_len_at_max_new_tokens()
             return

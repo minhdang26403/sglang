@@ -224,6 +224,11 @@ def match_kv_cache(
 ) -> MatchResult:
     """Match token_ids against tree_cache and adopt the hit as req's prefix."""
     if token_ids is None:
+        # For a brand-new request, `req.output_ids` is empty, so `token_ids` is just the
+        # prompt. If a request was preempted or retracted due to memory pressure, it
+        # already generated some tokens. Its new lookup key includes both its original
+        # prompt and the output tokens generated before it was retracted, allowing it to
+        # recover all of its previously computed KV cache!
         token_ids = req.origin_input_ids + req.output_ids
 
     match_result = tree_cache.match_prefix(
@@ -270,13 +275,27 @@ def match_kv_cache(
         match_result.mamba_host_hit_length,
     )
     req.matched_window_host_hit_lengths = dict(match_result.window_host_hit_lengths)
+    # Max matched prefix len for this request given its parameters (logprob, dllm).
     max_len = req._compute_max_prefix_len(len(token_ids))
+    # `req.host_hit_length` does not include `req.prefix_len`. It measures the extra,
+    # non-overlapping span of tokens found in CPU host memory that must be transferred
+    # from CPU to GPU.
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
     if match_result.cache_protected_len is not None:
+        # `req.kv.cache_protected_len` is the page-aligned boundary separating
+        # tree-owned KV `[0, cache_protected_len)` from request-private KV
+        # `[cache_protected_len, kv_allocated_len)` that `release_kv_cache` must
+        # free. For normal RadixCache matches, `match_result.cache_protected_len`
+        # is None because `req.prefix_len` is already tree-owned (and
+        # `init_next_round_input()` falls back to `protect_prefix(req.prefix_len)`).
+        # This field is only set when the matched `prefix_len` differs from the
+        # tree-owned span — e.g., streaming sessions (where a session slot holds private
+        # KV beyond what's in the tree) or uOCR document reuse (which sets
+        # `cache_protected_len=0` so non-tree reused slots are still freed on release).
         req.kv.protect_prefix(match_result.cache_protected_len)
     return match_result
 
@@ -429,6 +448,12 @@ def finish_restore_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
 
 
 def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
+    # When a request is retracted on OOM with KV offload on retraction enabled, SGLang
+    # can offload its KV to host RAM (`RetractionBackup`) so it can restore instead of
+    # recomputing prefill when re-admitted. Once the request is done (whether it
+    # finished normally or was aborted), it will never need that retraction backup
+    # again, so we free any leftover host pages `backup.host_indices` and clear
+    # `req.kv.retraction_backup` so they don't leak.
     backup = req.kv.retraction_backup
     if backup is None:
         return
@@ -479,6 +504,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         )
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
+        # Insert the request's newly computed page-aligned KV into the RadixCache and
+        # advance `req.kv.cache_protected_len` to that new page boundary.
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     if req.kv_rotation_base is not None and req.last_node is not None:
         # The frees below type the row's pages by this base, so it must still
@@ -489,11 +516,15 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
             f"req.last_node rotation base ({node_base})"
         )
     # The protected prefix is not this req's to free.
+    # Free the unaligned tail; everything up to `cache_protected_len` stays in
+    # `tree_cache` for future requests to reuse.
     tree_cache.free_kv_row(
         req.kv,
         [(req.kv.cache_protected_len, owned_kv_len)],
         rotation_base=req.kv_rotation_base,
     )
+    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    # Unlock `[0, cache_protected_len)` so tree-owned pages become evictable.
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(
