@@ -137,8 +137,11 @@ class RequestRetirer:
         # PD decode backs the KV up to host to restore it without recompute; a caller
         # that will rebootstrap passes offload_kv=False to skip the copy.
         if get_disagg().disaggregation_mode != "decode":
+            # Normal or PD-prefill case.
             resumable = req.resumable_by_reprefill
         elif offload_kv:
+            # PD-decode with KV offloading: copy the request's KV to CPU host RAM so it
+            # can resume later without recompute.
             resumable = backup_kv_cache(
                 req,
                 self.tree_cache,
@@ -147,11 +150,18 @@ class RequestRetirer:
                 get_disagg().disaggregation_decode_retraction_backup,
             )
         else:
+            # PD-decode without KV offloading: skip the host copy and check whether we
+            # can re-pull KV from a prefill node.
             resumable = req.resumable_by_rebootstrap
         # TODO (csy): for preempted requests, we may want to insert into the tree
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # NOTE(lsyin): we should use the newly evictable memory instantly.
+        # `release_kv_cache()` freed `req`'s private decoded KV, but for its tree-owned
+        # prefix it only called `unlock()` (making those pages evictable without
+        # returning them to the allocator). Evict immediately to reclaim enough free
+        # slots for the remaining running requests to decode for the next
+        # `SGLANG_RETRACT_DECODE_STEPS` steps.
         num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
         evict_from_tree_cache(self.tree_cache, num_tokens)
 
@@ -215,12 +225,21 @@ def stream_then_release(
     release_ops: List[Callable[[], None]],
 ) -> None:
     """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    # `stream()` (`output_streamer`) mutates `req.finished_len` from `None` to
+    # `len(req.output_ids)` as a side effect for finished requests that didn't already
+    # set it (e.g., `FINISH_ABORT`, grammar termination).
     lens_before = [req.finished_len for req in reqs]
     stream()
     lens_sent = [req.finished_len for req in reqs]
+    # Restore pre-send `finished_len` for `release_ops`: `release_kv_cache` ->
+    # `req.owned_kv_len()` branches on `finished_len is None` (if non-None, it treats it
+    # as a stop-token trim and caps owned KV at `prompt + finished_len`).
     for req, finished_len in zip(reqs, lens_before):
         req.finished_len = finished_len
     run_release_ops(release_ops)
+    # Re-apply post-send `finished_len` so downstream consumers (e.g., multi-turn /
+    # streaming sessions keeping `req` in `session.turns`, post-step metrics/tests)
+    # still see `stream()`'s populated value.
     for req, finished_len in zip(reqs, lens_sent):
         req.finished_len = finished_len
 

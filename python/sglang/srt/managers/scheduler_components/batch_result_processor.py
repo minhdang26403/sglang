@@ -422,6 +422,10 @@ class SchedulerBatchResultProcessor:
             reqs=stream_reqs,
             release_ops=kv_ops,
         )
+
+        # TODO(dang): this should be moved to `process_batch_result_prefill`. Even
+        # better would be a context manager (`with allocator.free_group()`) so the
+        # pairing is enforced structurally.
         self.token_to_kv_pool_allocator.free_group_end()
 
     def process_batch_result_prefill(
@@ -430,6 +434,21 @@ class SchedulerBatchResultProcessor:
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         skip_stream_req = None
+        # List of boolean values that indicates whether each launched request is still
+        # active in `running_reqs`, `prefill_launched_reqs`, or `chunked_reqs`.
+        # Why it's needed:
+        # - `batch` is a frozen snapshot of requests at launch time.
+        # - Between launching `batch` on GPU and processing its result (especially in
+        #   overlap scheduling or PP, where the scheduler handles abort requests,
+        #   retracts on OOM, or finishes requests from the previous step while this
+        #   batch is in flight), a request in `batch.reqs` may have already been
+        #   aborted, retracted, or finished.
+        # - However, the GPU output tensors (`next_token_ids`, `hidden_states`,
+        #   `input_token_logprobs`) still have rows for all launched requests.
+        # So the loop still iterates over every row to keep packed offsets
+        # (`hidden_state_offset`, `logprob_pt`) aligned, and uses this list to skip
+        # committing tokens, updating state, or streaming output for any request that
+        # already left. In non-overlap mode without aborts, this is all `True`.
         still_in_batch_rows = self._rows_still_in_batch(batch)
         self.token_to_kv_pool_allocator.free_group_begin()
         # Each generation row's KV work, queued in row order for _flush_prefill.
@@ -438,6 +457,14 @@ class SchedulerBatchResultProcessor:
 
         if self.is_generation:
             if result.copy_done is not None:
+                # Populated by `Scheduler.run_batch()` in overlap scheduling: after
+                # launching forward + sampling on `forward_stream`, it creates this CUDA
+                # event and calls `_copy_result_to_cpu()` to enqueue async D2H copies on
+                # `copy_stream`, recording `copy_done` at the end of `copy_to_cpu()`. In
+                # non-overlap mode, `copy_done` is usually `None` and the CPU instead
+                # blocks later when reading `next_token_ids.tolist()`.
+                # Block the CPU thread until those async D2H copies (`next_token_ids`,
+                # logprobs, hidden states, etc.) finish.
                 result.copy_done.synchronize()
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
@@ -473,6 +500,10 @@ class SchedulerBatchResultProcessor:
 
             self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
 
+            # Only used if `batch.return_hidden_states` is enabled (when the caller asks
+            # for hidden states, or EAGLE spec decoding needs them). Determine whether
+            # `logits_output.hidden_states` captured NULL, LAST, or FULL rows
+            # (see `_append_prefill_hidden_states` for per-mode layout and slicing).
             hidden_state_offset = 0
             prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
                 batch,
@@ -482,10 +513,22 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+                # While a request still has more chunks remaining, it stays in
+                # `chunked_reqs`. As soon as its last chunk fits in the current batch,
+                # the scheduler moves it out of `chunked_reqs` into
+                # `prefill_launched_reqs`.
                 is_middle_chunk = req is batch.chunked_req
                 should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
                 # A reason here finishes the request without committing this
                 # forward's output: a failed KV load or an unusable sampling mask.
+                # Rare error path where the GPU forward pass already ran, but its output
+                # token is invalid and must be thrown away (aborting the request instead
+                # of committing the token).
+                # When loading a cached prompt prefix from external storage (e.g. remote
+                # KV store) into GPU memory, the load can fail (storage error or
+                # timeout), meaning the prefix KV blocks never arrived in GPU memory.
+                # Because the forward pass computed against invalid prefix KV, the
+                # output token is garbage, so discard the output and abort the request.
                 discard_finish_reason = (
                     req.discard_output_reason if should_commit_output else None
                 )
@@ -497,6 +540,9 @@ class SchedulerBatchResultProcessor:
                     assert logits_output is not None
                     statuses = logits_output.next_token_sampling_mask_status
                     status = None if statuses is None else statuses[i]
+                    # If the sampler reports a non-OK status (e.g., support exceeded
+                    # buffer capacity), we discard the output and abort rather than
+                    # returning invalid RL data.
                     discard_finish_reason = self.get_sampling_mask_finish_reason(
                         status=status
                     )
@@ -551,6 +597,11 @@ class SchedulerBatchResultProcessor:
                         # The overlap pages' text is already the first outputs.
                         req.update_finish_state()
                     else:
+                        # Prefill pass always produces 1 token per request, even with
+                        # speculative decoding enabled. During prefill step, the target
+                        # model processes the prompt and samples the first token (and
+                        # for EAGLE, captures hidden states to seed the draft model for
+                        # the next step).
                         # req output_ids are set here
                         req.output_ids.append(next_token_id)
 
@@ -565,8 +616,23 @@ class SchedulerBatchResultProcessor:
                         and req in batch.decoding_reqs
                         and not batch.spec_algorithm.is_none()
                     ):
+                        # Non-spec decode commits eagerly: `prepare_for_decode()` ->
+                        # `allocate_decode(1)` already bumped `kv_committed_len += 1`
+                        # before the forward (even for MIXED batches), so we skip this
+                        # when `spec_algorithm.is_none()` to avoid double-counting.
+                        # Spec decode commits lazily: `prepare_for_decode()` only bumps
+                        # `kv_allocated_len` (since `accept_len` isn't known upfront),
+                        # and on normal DECODE steps `process_batch_result_decode`
+                        # advances `kv_committed_len` by `accept_len`. In a MIXED batch,
+                        # spec workers bypass draft+verify and fold each decode req in
+                        # as a 1-token extend, so advance `kv_committed_len` by 1 here
+                        # for the next DECODE spec step.
                         req.kv.commit_decode(1)
                     if req.finished():
+                        # Handle finished requests from both prefill (e.g.,
+                        # `max_new_tokens=1` or immediate EOS) and decode in a mixed
+                        # batch. `request_retirer.release` checkpoints KV into
+                        # `tree_cache` and frees the request slot.
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
@@ -581,6 +647,14 @@ class SchedulerBatchResultProcessor:
                         )
                         req.time_stats.set_completion_time()
                     elif not batch.decoding_reqs or req not in batch.decoding_reqs:
+                        # Unfinished prefill request: checkpoint its prompt KV into
+                        # `tree_cache` immediately so newly arriving requests can reuse
+                        # the prefix without waiting for this request to finish
+                        # decoding.
+                        # Unfinished decode requests in a MIXED batch are intentionally
+                        # NOT checkpointed per step to avoid CPU overhead and tree
+                        # fragmentation. Hence, their KV stays in `req_to_token_pool`
+                        # and is checkpointed once they finish.
                         kv_ops.append(
                             partial(checkpoint_kv_cache, req, self.tree_cache)
                         )
@@ -897,6 +971,9 @@ class SchedulerBatchResultProcessor:
         store: bool = True,
     ) -> int:
         if capture_hidden_mode.is_full():
+            # FULL: shape `[sum(extend_input_len_per_req), hidden_size]` (all extended
+            # prompt tokens packed flat). Always advance `hidden_state_offset` by so
+            # later requests stay aligned.
             start = hidden_state_offset
             hidden_state_offset += extend_input_len
             if not store or not req.return_hidden_states:
@@ -906,8 +983,12 @@ class SchedulerBatchResultProcessor:
             if req.return_hidden_states is True:
                 req.hidden_states.append(req_hidden_states.cpu().clone().tolist())
             elif req.return_hidden_states == "last":
+                # Batch captured FULL (e.g. another request or EAGLE needed FULL), but
+                # this individual request only asked for its last token's hidden state.
                 req.hidden_states.append(req_hidden_states[-1].cpu().tolist())
         elif capture_hidden_mode.is_last():
+            # LAST: shape `[B, hidden_size]` (1 row per request: last prompt token
+            # only). Advance `hidden_state_offset` by 1 per request.
             index = hidden_state_offset
             hidden_state_offset += 1
             if store and req.return_hidden_states:
@@ -1120,11 +1201,20 @@ class SchedulerBatchResultProcessor:
 
         output_ids = []
         grammar_rejected_rows = [False] * len(batch.reqs)
+        # NOTE: `ForwardMode` is shared by two layers:
+        # - `ScheduleBatch.forward_mode` (scheduler level, here): speculative decode
+        #   steps stay `DECODE` (never `TARGET_VERIFY` / `DRAFT_EXTEND_V2`).
+        # - `ForwardBatch.forward_mode` (worker / attention level): spec workers
+        #   internally set `TARGET_VERIFY` / `DRAFT_EXTEND_V2` (which have
+        #   `is_extend() == True` so attention kernels run multi-token extend).
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
                 accept_lens = [1] * len(batch.reqs)
                 stride = 1
             else:
+                # In spec decode, each request can accept a different number of tokens,
+                # but GPU verification kernels write into a fixed-size `[B, stride]`
+                # buffer, flattened to `[B * stride]`.
                 accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
                 stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
@@ -1140,11 +1230,19 @@ class SchedulerBatchResultProcessor:
                     )
                 output_ids.append(run)
         else:
+            # Never entered from `process_batch_result_decode`. Entered when
+            # `_sampling_barrier()` resolves an in-flight prefill (EXTEND/MIXED) batch
+            # under overlap scheduling so step N+1's sampler sees step N's grammar FSM
+            # state / custom logit processor pending tokens. Memoizing
+            # `result.output_ids` here also tells `process_batch_result_prefill` not to
+            # advance the grammar FSM twice.
             for i, req in enumerate(batch.reqs):
                 if req is batch.chunked_req:
+                    # Skip any middle chunk.
                     output_ids.append([])
                     continue
                 if req.grammar is not None and still_in_batch_rows[i]:
+                    # Advance `req.grammar` over the prefill's sampled token.
                     self._accept_grammar_tokens(req, next_token_ids[i])
                 if self.uocr_runtime is not None and self.uocr_runtime.splices_prefill(
                     req
@@ -1360,6 +1458,11 @@ class SchedulerBatchResultProcessor:
             still_in_batch_rows=still_in_batch_rows,
             logits_output=logits_output,
         )
+        # `result.output_emitted` is only True when `emit_decode_output()` already
+        # committed and streamed this step's tokens early during `_sampling_barrier()`
+        # (under overlap scheduling with grammar / custom logit processors, and only if
+        # a subclass enables `_emits_output_at_grammar_barrier()` — False by default).
+        # Verify the exact same rows/tokens emitted early are being retired here.
         if result.output_emitted:
             self._check_emitted_output(result, output_ids, still_in_batch_rows)
 
@@ -1656,6 +1759,9 @@ class SchedulerBatchResultProcessor:
             if returns_support_logprobs:
                 support_row += 1
 
+    # Opt-in feature (mainly for RL pipelines): unpacks the post-filter sampling support
+    # (tokens surviving top-k/top-p/min-p) and normalized behavior-policy logprobs for
+    # requests with `return_sampling_mask=True`. No-op in normal serving.
     @staticmethod
     def materialize_sampling_mask_output(
         reqs: List[Req],
@@ -1755,7 +1861,8 @@ class SchedulerBatchResultProcessor:
         )
 
     def _prepare_kv_cache_release(self, req: Req) -> None:
-        # Only workers that keep KV outside the pool (MLX) define the hook.
+        # Only workers that keep KV outside the pool (Apple MLX) define the hook.
+        # No-op on CUDA.
         prepare_release = getattr(
             self.model_worker, "prepare_for_kv_cache_release", None
         )

@@ -656,6 +656,12 @@ class SchedulerInvariantChecker:
                         Severity.CORRUPTION,
                         f"Request {req.rid} is in both {owners[req].name} and {kind.name}",
                     )
+                # `req.owner_list` is maintained exclusively by `ReqList`:
+                #   - Set to `self` in `ReqList._adopt()` when joining a list.
+                #   - Cleared to `None` in `_leave()` when moving out or retiring.
+                # It can become out of sync if a list's internal storage is mutated
+                # directly, bypassing `move()`/`_join()`/`_leave()`, or if a custom
+                # `ReqList` subclass forgets to call `_adopt()` or clear `owner_list`.
                 if req.owner_list is not reqs:
                     owner = req.owner_list
                     self.reporter.report(

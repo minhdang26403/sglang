@@ -19,6 +19,10 @@ class DecodeRows:
     it. A beam tail's member rows follow the requests' rows and stay outside
     the key."""
 
+    # Cache key for `sampling_rows`: snapshots of the batch's `reqs` (in order) and
+    # their `req_pool_indices` (`slots`). As long as `matches(batch)` confirms both are
+    # unchanged on the next decode step, `sampling_rows` is reused without re-running a
+    # GPU `gather()`.
     reqs: List[Req]
     slots: List[int]
     sampling_rows: SamplingRows

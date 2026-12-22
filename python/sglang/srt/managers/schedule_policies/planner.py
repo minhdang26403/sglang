@@ -246,6 +246,8 @@ class SchedulePlanner:
         if self._lpm_with_priority:
             return self._sort_lpm_with_priority(waiting_queue, bootstrap_queue)
 
+        # When Bounded LPM is inactive, pick one ranker for the whole queue (under LPM:
+        # full LPM when queue <= 128, pure FCFS when > 128).
         ranker = self._active_ranker(waiting_queue)
         if (
             self._priority_fcfs.priority_sign is not None
@@ -262,6 +264,12 @@ class SchedulePlanner:
         if isinstance(plan, NoMatch):
             # Cache-agnostic policies sort without matching; match anyway so the load
             # snapshot sees num_matched_prefix_tokens.
+            # Even for cache-agnostic policies, calculating number of matched prefix
+            # tokens is still useful for reporting worker's load (/v1/loads) to the load
+            # balancer. Hence, we will do so if matching prefix is fast.
+            # In PD disaggregation, decode node never runs prefill for waiting requests.
+            # It only receives pre-computed KV transfers over RDMA. Calculating prefill
+            # prefix hits on a decode node is meaningless.
             if self._matches_unranked_waiting():
                 for r in waiting_queue:
                     match_kv_cache(r, self.tree_cache)
@@ -330,9 +338,14 @@ class SchedulePlanner:
         """Before the head of the queue is matched: give the tail a prefix length
         on a fast-match cache and touch its prefixes, so the head's prefixes are
         the most recent."""
+        # When prefix matching is fast, still match `tail` so load reporting sees
+        # accurate prefix-hit counts (`init_next_round_input` only updates match
+        # metadata; no KV is allocated).
         if self._matches_unranked_waiting():
             for r in tail:
                 r.init_next_round_input(self.tree_cache)
+        # Refresh LRU timestamps for `tail` first so matching the active head right
+        # after leaves the active window's prefixes more recent in LRU.
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -377,6 +390,8 @@ class SchedulePlanner:
             or not self.tree_cache.supports_prefix_sharing()
         ):
             return
+        # Rate-limit LRU refreshes so we only pay for touching waiting prefixes once
+        # every `WAITING_PREFIX_REFRESH_INTERVAL` scheduling passes.
         refresh = (
             self._waiting_prefix_refresh_calls % WAITING_PREFIX_REFRESH_INTERVAL == 0
         )
@@ -386,6 +401,8 @@ class SchedulePlanner:
         # Bootstrap-queued requests run after the waiting queue, so touch them first.
         for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
             touch_waiting_prefix(r, self.tree_cache)
+        # Cap how many waiting requests we touch so LRU refresh cost stays bounded even
+        # under deep queues; touch head last so earlier requests stay freshest.
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
             touch_waiting_prefix(r, self.tree_cache)
 
@@ -418,6 +435,7 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
+        # This tree is used for each batch, so need to reset it every time we use it.
         self._in_batch_prefix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
@@ -425,7 +443,12 @@ class SchedulePlanner:
         candidates = []
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
+            # This computes `num_matched_prefix_tokens` for each request, which will be
+            # used to sort requests based on its prefix length.
             self._match_for_ranking(r, prefix_ids)
+            # If a request already matched a large number of tokens in the GPU cache, it
+            # is already getting a real cache hit. There is no need to delay it. We only
+            # care about requests that suffered a cache miss or a negligible hit.
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
@@ -438,6 +461,10 @@ class SchedulePlanner:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
+        # In-batch prefix caching prevents the engine from redundantly computing the
+        # exact same uncached prompt multiple times across concurrent requests. In such
+        # case, we should schedule only one pioneer request first, and temporarily
+        # deprioritize the rest until the pioneer writes the KV cache into GPU VRAM.
         for r, key_ids, threshold in candidates:
             key = RadixKey.from_req(r, key_ids)
             match_result = self._in_batch_prefix_tree.match_prefix(
@@ -448,8 +475,11 @@ class SchedulePlanner:
                     self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
                 )
             if match_result.device_prefix_len >= threshold:
+                # If the prefix match is large enough, delay scheduling this request and
+                # wait for another request to fill the KV cache.
                 temporary_deprioritized.add(r.rid)
             else:
+                # If there is no match or the match is too small, we will schedule it.
                 # Insert with a dummy value; only the keys are matched.
                 self._in_batch_prefix_tree.insert(
                     InsertParams(

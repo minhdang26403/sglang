@@ -26,6 +26,8 @@ class ForwardMode(IntEnum):
     # Contains both EXTEND and DECODE when doing chunked prefill.
     MIXED = auto()
     # No sequence to forward. For data parallel attention, some workers will be IDLE if no sequence are allocated.
+    # A dummy batch with no real requests used in Data Parallel (DP) attention / Expert
+    # Parallel (EP) when this rank has no work, while another DP rank does.
     IDLE = auto()
 
     # Used in speculative decoding: verify a batch in the target model.
@@ -35,6 +37,17 @@ class ForwardMode(IntEnum):
 
     # Used in disaggregated decode worker
     # Represent a batch of requests having their KV cache ready to start decoding
+    # In PD disaggregation, the Prefill server already ran the prompt forward pass,
+    # sampled the first token, and transferred the KV cache to the Decode server, so
+    # these requests don't need a prefill forward pass (replacing EXTEND). `PREBUILT` is
+    # a one-shot admission batch on the Decode server:
+    # - 1st iteration (PREBUILT): skips the real model forward; in
+    #   `process_batch_result_prebuilt`, checks if any request already finished on that
+    #   first token (releasing its KV cache) and streams the first token (immediately or
+    #   only for finished requests, depending on
+    #   `--disaggregation-decode-first-token-stream`).
+    # - 2nd+ iterations (DECODE): unfinished requests are merged into `running_batch`
+    #   and transition to normal `DECODE` batches.
     PREBUILT = auto()
 
     # Used in dLLM

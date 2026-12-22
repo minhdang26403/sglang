@@ -23,10 +23,27 @@ logger = logging.getLogger(__name__)
 
 
 class SchedulerInputBlocker:
+    """
+    In reinforcement learning (RLHF / PPO / GRPO) or co-located architectures (e.g.,
+    Megatron + SGLang running on the same cluster):
+    1. The engine alternates between Rollout Phase (SGLang generating trajectories) and
+    Training / Weight Update Phase (Megatron updating model weights or NCCL gradient
+    syncs).
+    2. While weights are being updated, LoRA adapters swapped, or memory pools
+    reorganized, the scheduler must not admit new user requests into the execution
+    pipeline.
+    3. If an incoming prompt slips in mid-update, the forward pass will execute against
+    partially written weights or invalid memory pointers.
+    """
+
     def __init__(self, noop: bool):
         self._state = _State.UNBLOCKED
         self._block_depth = 0
+        # Regular requests inside the current `BLOCK` .. `UNBLOCK` cohort.
         self._pending_reqs = []
+        # Unprocessed regular requests or the next cohort's `BLOCK`/`UNBLOCK` that
+        # arrived after this rank's `UNBLOCK` while it is still waiting at
+        # `_global_unblock_barrier`.
         self._deferred_reqs = []
         self._noop = noop
         self._global_unblock_barrier = PollBasedBarrier(noop=noop)
@@ -55,6 +72,8 @@ class SchedulerInputBlocker:
             for index, recv_req in enumerate(recv_reqs):
                 if self._state == _State.GLOBAL_UNBLOCK_BARRIER:
                     # Each guard cohort must finish the same barrier on every rank.
+                    # Once a rank finishes processing one guard cohort, it stops
+                    # processing further requests.
                     self._deferred_reqs.extend(recv_reqs[index:])
                     break
                 output_reqs += self._handle_recv_req(recv_req)
@@ -89,6 +108,8 @@ class SchedulerInputBlocker:
             if self._state == _State.UNBLOCKED:
                 return [recv_req]
             else:
+                # Regular requests arriving in `BLOCKED` state are held here instead of
+                # returing to the scheduler.
                 self._pending_reqs.append(recv_req)
                 return []
 
@@ -104,6 +125,9 @@ class SchedulerInputBlocker:
         self._block_depth -= 1
         if self._block_depth:
             return
+        # The state changes when we receive a matching number of `UNBLOCKED` requests in
+        # this cohort. However, we won't release `_pending_reqs` yet. We need to wait
+        # until every other rank has also reached `local_arrive()`.
         self._change_state(
             original=_State.BLOCKED, target=_State.GLOBAL_UNBLOCK_BARRIER
         )

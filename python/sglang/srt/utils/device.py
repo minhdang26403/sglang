@@ -667,13 +667,45 @@ def async_h2d_stack(
 
 
 def async_h2d_tensor(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
-    """Copy ``tensor`` to ``device``, staging host tensors in pinned memory."""
+    """Copy ``tensor`` to ``device``, staging host tensors in pinned memory.
+
+    Ensures the host-to-device (H2D) transfer enqueues asynchronously without stalling
+    the CPU thread on pending GPU work in the target stream.
+    """
     if not tensor.is_cpu:
         return tensor.to(device)
-    # Pinned memory is off under Confidential Computing and for CPU targets.
+
+    # Pinned memory is unavailable under Confidential Computing and unnecessary for CPU
+    # targets; fall back directly.
     if not is_pin_memory_available(device):
         return tensor.to(device, non_blocking=True)
     if not tensor.is_pinned():
+        # Why pinned memory is required:
+        #   The GPU's PCIe DMA engine cannot read pageable RAM directly since it cannot
+        #   handle OS page faults or relocated physical pages. Every H2D DMA—sync or
+        #   async—must read from page-locked (pinned) memory.
+        #
+        # Why pin explicitly instead of calling `.to(device, non_blocking=True)`
+        # directly on a pageable tensor:
+        #   Both paths pay a fast CPU RAM->RAM memcpy (pageable -> pinned). The
+        #   difference is whether the CPU blocks waiting on the GPU stream:
+        #
+        #   1. Pageable `to(device, non_blocking=True)` (`cudaMemcpyAsync`):
+        #      The CUDA driver stages bytes through a small, fixed internal pinned
+        #      buffer. Tiny transfers (typically <= 64 KB) may return once staged, but
+        #      larger or back-to-back transfers must chunk and wait for earlier DMA
+        #      chunks, which are queued behind active GPU kernels on the stream, to
+        #      finish before the staging buffer can be reused. Per the CUDA spec,
+        #      pageable `cudaMemcpyAsync` gives no async guarantee and effectively
+        #      stalls the CPU on the GPU stream/DMA.
+        #
+        #   2. Explicit `tensor.pin_memory()` + `to(device, non_blocking=True)`:
+        #      `pin_memory()` does a pure CPU memcpy into a dedicated buffer from
+        #      PyTorch's `CachingHostAllocator` (zero GPU/stream wait). PyTorch tracks
+        #      that buffer's lifetime with a CUDA stream event so it is not recycled
+        #      until DMA finishes (even after this Python tensor is garbage-collected).
+        #      Because CUDA receives a true pinned pointer, `cudaMemcpyAsync` simply
+        #      enqueues the DMA command and returns to Python immediately.
         tensor = tensor.pin_memory()
     return tensor.to(device, non_blocking=True)
 

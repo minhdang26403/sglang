@@ -87,6 +87,14 @@ def _default_params(capacity: int, device) -> torch.Tensor:
 class PenaltyTables(NamedTuple):
     """One row, or one `params` column, per penalty index."""
 
+    # `capacity` is the current number of allocated penalty slots (how many concurrent
+    # penalized requests the pool can hold, indexed by `req.penalty_index` in
+    # 0..capacity-1).
+    # `counts[penalty_index, token_id]` tracks how many times `token_id` has been
+    # generated so far by that request. Capacity starts at 0 (no GPU memory allocated
+    # when no requests use penalties), grows dynamically as more concurrent penalized
+    # requests are admitted, and is freed back to 0 once the last penalized request
+    # exits.
     counts: torch.Tensor  # [capacity, vocab] int32 output-token counts
     lens: torch.Tensor  # [capacity] int32 output lengths
     params: torch.Tensor  # [4, capacity] int32

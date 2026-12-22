@@ -166,6 +166,10 @@ class SamplingBatchInfo:
 
         `num_prefill_rows`: how many leading rows prefill; 0 unless the batch extends.
         """
+        # Copy every gathered field from the `SamplingRows` NamedTuple onto `self` by
+        # name (`self.temperatures = rows.temperatures`, etc.). Relies on `SamplingRows`
+        # using the exact same field names as `SamplingBatchInfo` (order does not
+        # matter).
         for name, value in zip(rows._fields, rows):
             setattr(self, name, value)
 
@@ -206,6 +210,10 @@ class SamplingBatchInfo:
             else None
         )
 
+        # `mask_rows` holds indices into `reqs` for requests that want a sampling mask;
+        # the sampler compacts those into a `len(mask_rows)` tensor. `capture_rows`
+        # intentionally stores positions within that compacted `mask_rows` tensor, NOT
+        # indices into `reqs`.
         mask_rows = [i for i, r in enumerate(reqs) if r.return_sampling_mask]
         capture_rows = [
             j

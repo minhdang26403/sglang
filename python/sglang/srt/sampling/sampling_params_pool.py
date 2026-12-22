@@ -91,6 +91,9 @@ class SamplingRows(NamedTuple):
         slots; only `penalties` holds per-launch state."""
         if self.penalties is None:
             return self
+        # Because a `NamedTuple` is immutable, `self._replace(penalties=...)` returns a
+        # shallow copy of `self` with only `penalties` swapped out; all other GPU tensor
+        # references are shared as-is.
         return self._replace(penalties=self.penalties.for_another_launch())
 
 
@@ -123,13 +126,29 @@ class SamplingParamsTable:
             dtype=torch.int32,
             device=device,
         )
+        # `self.values` has dtype int32, so writing 1.0 directly into it would truncate
+        # to integer 1 (0x00000001) instead of storing float32 bits (0x3f800000).
+        # `.view(torch.float32)` aliases the same memory as float32 (zero-copy) so float
+        # writes store exact fp32 bit patterns for later `.view(torch.float32)` reads.
         floats = self.values.view(torch.float32)
         floats[self.TEMPERATURE] = 1.0
+        # No top-p filtering by default.
         floats[self.TOP_P] = 1.0
+        # No top-k filtering by default.
         self.values[self.TOP_K] = TOP_K_ALL
         self.values[self.PENALTY_INDEX] = -1
         # Slot 0 is the padding slot: a graph's padded rows read it and no request
         # is written to it; top_k 1 makes those discarded rows draft by argmax.
+        # CUDA graphs are captured for fixed batch sizes (e.g., 4, 8, 16). When a
+        # smaller batch (e.g., 5 reqs) replays a larger graph (8), the extra 3 rows are
+        # dummy/padded rows whose outputs are sliced off (`[:real_bs]`) after the graph
+        # finishes. Those padded rows have zero-filled `req_pool_idx = 0`, so they read
+        # column 0 (real requests are never assigned slot 0). `top_k = 1` picks the
+        # single max logit (cheap, deterministic argmax) instead of wasting work on full
+        # random sampling over the vocab. 0 does not work here because the GPU sampler
+        # still runs on every row and must output a valid token ID; `top_k = 0` would
+        # keep 0 tokens (all logits -inf -> NaN / kernel failure), so 1 is the smallest
+        # valid value.
         self.values[self.TOP_K, 0] = 1
 
     def temperatures(self, slots: torch.Tensor) -> torch.Tensor:
@@ -150,9 +169,29 @@ class SamplingParamsTable:
 class SamplingParamsPool:
     def __init__(self, num_rows: int, vocab_size: int, device):
         self.table = SamplingParamsTable(num_rows, device)
+        # `LogitBiasStore` is a GPU arena for variable-length `logit_bias` entries (the
+        # API feature where a request passes `{token_id: bias}` to boost or ban specific
+        # tokens before sampling). Unlike `temperature` or `top_p` (1 fixed scalar per
+        # request), `logit_bias` is a variable-length (0 entries for most requests, or N
+        # `(token_id, bias)` pairs). It doesn't fit in a fixed-size column of
+        # `SamplingParamsTable`.
         self.logit_bias_store = LogitBiasStore(num_rows, device)
         # The pool the table's penalty indices point into.
+        # `PenaltyStatePool` is a lazy GPU-resident pool for stateful sampling
+        # penalties. Tracking penalties requires large per-request mutable history
+        # (e.g., per-token counts of size `[capacity, vocab_size]`), and most requests
+        # don't use penalties. Rather than allocating for every request slot up front,
+        # it allocates slots lazily only for penalized requests (and drops its tables
+        # when none remain), while `SamplingParamsTable` stores only a `PENALTY_INDEX`
+        # (`-1` if unpenalized).
         self.penalty_state_pool = PenaltyStatePool(vocab_size, device)
+        # CPU-side NumPy mirrors (indexed by `req_pool_idx`) used for Python
+        # control-flow decisions in `gather()` without triggering a blocking GPU->CPU
+        # sync. At launch, the CPU needs to decide which sampling kernels to run or skip
+        # (e.g., pure argmax if all rows are greedy, or skipping top-p / min-p / seed /
+        # penalty / watermark work when no row in the batch uses them). Reading those
+        # values back from `self.table.values` would stall the GPU pipeline, so
+        # `write()` mirrors the minimal decision metadata here once at admission.
         self.top_ks_host = np.full(num_rows, TOP_K_ALL, dtype=np.int64)
         self.uses_top_p_host = np.zeros(num_rows, dtype=bool)
         self.uses_min_p_host = np.zeros(num_rows, dtype=bool)
@@ -197,6 +236,10 @@ class SamplingParamsPool:
             )
 
         # The table's fields, then the slots in a last row: one copy writes them.
+        # `index_copy_` on GPU requires both the target `slots` and the field values to
+        # live on device. Piggybacking `slots` onto the extra last row lets us send both
+        # in a single H2D transfer instead of two, then split them on GPU via zero-copy
+        # slices (`values[-1]` as indices, `values[:-1]` as source values).
         host_values = np.empty(
             (self.table.values.shape[0] + 1, len(reqs)), dtype=np.int32
         )
@@ -208,9 +251,18 @@ class SamplingParamsPool:
         host_floats[self.table.MIN_P] = [p.min_p for p in params]
         host_values[self.table.PENALTY_INDEX] = penalty_indices
         deterministic = _deterministic()
-        seeds = np.array([_seed(r, deterministic) for r in reqs], dtype=np.int64)
+        # Pack each int64 seed into two int32 slots (SEED_LO, SEED_HI) without
+        # bit-shifting. Assumes little-endian byte order so the low 32 bits precede the
+        # high 32 bits.
+        seeds = np.array(
+            [_seed(r, deterministic) for r in reqs], dtype=np.int64
+        )  # (N,) int64
         host_values[self.table.SEED_LO : self.table.SEED_HI + 1] = (
-            seeds.view(np.int32).reshape(-1, 2).T
+            seeds.view(
+                np.int32
+            )  # Zero-copy reinterpret as (2N,) int32: [lo_0, hi_0, lo_1, hi_1, ...]
+            .reshape(-1, 2)  # Pair each seed's halves as (N, 2): [[lo_0, hi_0], ...]
+            .T  # Transpose to (2, N): row 0 -> SEED_LO, row 1 -> SEED_HI
         )
         host_values[self.table.LOGIT_BIAS_OFFSET] = store.offsets_host[slots]
         host_values[self.table.LOGIT_BIAS_COUNT] = store.counts_host[slots]
@@ -268,10 +320,20 @@ class SamplingParamsPool:
 
 
 def _join_seed_halves(lo: torch.Tensor, hi: torch.Tensor) -> torch.Tensor:
+    # Reconstruct [bs] int64 seeds from two [bs] int32 halves (SEED_LO, SEED_HI) via
+    # bit-level reinterpretation instead of bitwise shifts/masks:
+    # 1. `torch.stack((lo, hi), dim=1)` interleaves them into a contiguous [bs, 2] int32
+    #    tensor so each row is `[lo[i], hi[i]]` in memory (8 bytes per row, matching
+    #    little-endian int64 layout.
+    # 2. `.view(torch.int64)` reinterprets each 2x int32 pair as one int64 -> [bs, 1].
+    # 3. `.view(-1)` flattens [bs, 1] -> [bs].
     return torch.stack((lo, hi), dim=1).view(torch.int64).view(-1)
 
 
 def _deterministic() -> bool:
+    # The flag `--enable-deterministic-inference` is off by default. When enabled,
+    # SGLang makes inference reproducible (same prompt + same params -> identical
+    # outputs regardless of batch size or concurrent traffic).
     return get_exec().deterministic.enable_deterministic_inference
 
 

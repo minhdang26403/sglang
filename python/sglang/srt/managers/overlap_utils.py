@@ -146,12 +146,29 @@ def resolve_forward_inputs(
     # conditioning stage), which have no deferred relay to flush.
     if future_map is not None and not future_map.takes_deferred_relay(batch):
         future_map.flush_deferred_relay()
+
     if batch.prefill_input_ids_cpu is not None:
+        # Prefill or mixed batch: prompt tokens `prefill_input_ids_cpu` were staged on
+        # pinned CPU by `prepare_for_extend()`.
         prefill_gpu = batch.prefill_input_ids_cpu.to(batch.device, non_blocking=True)
         if batch.mix_running_indices is not None:
+            # Mixed batch: gather the decode reqs' last-sampled tokens on GPU from
+            # `output_tokens_buf` and concatenate them after `prefill_gpu`.
+
             # Keep mix_running_indices (= the mixed-in running batch's req_pool_indices, freed
             # after merge_batch) alive on the forward stream until this gather completes.
             # CPU has no cross-stream reuse hazard (and record_stream rejects CPU tensors).
+            # `mix_running_indices` was allocated on `schedule_stream`, but this gather
+            # reads it on `forward_stream` and clears `batch.mix_running_indices = None`
+            # right after enqueueing (dropping the last Python ref while the GPU kernel
+            # may still be running). PyTorch's caching allocator only tracks a tensor's
+            # lifetime on its allocating stream by default; `record_stream()` marks
+            # `forward_stream` as another user, so when Python frees the tensor the
+            # allocator attaches a CUDA event on `forward_stream` and delays recycling
+            # that GPU memory block until `forward_stream` passes that point (preventing
+            # a cross-stream use-after-free). The `device.type != "cpu"` guard is for
+            # CPU-only/mock runs, since CPU tensors have no CUDA streams and
+            # `record_stream()` raises an error on them.
             if batch.mix_running_indices.device.type != "cpu":
                 batch.mix_running_indices.record_stream(
                     torch.get_device_module(batch.device).current_stream()
@@ -161,6 +178,12 @@ def resolve_forward_inputs(
                 and get_schedule().launches_before_result
             ):
                 future_map.resolve_mixed_spec_tails(batch)
+            # Non-blocking GPU gather enqueued on `forward_stream`. No CPU sync is
+            # needed even under overlap scheduling: step N's sampling and write to
+            # `output_tokens_buf` were enqueued earlier on the same `forward_stream`, so
+            # FIFO stream order guarantees the write finishes before this read runs (and
+            # `forward_stream.wait_stream(schedule_stream)` in `run_batch()` already
+            # ordered `mix_running_indices` from `schedule_stream`).
             decode_gpu = future_map.output_tokens_buf[batch.mix_running_indices]
             if _DEBUG_ASSERT:
                 _assert_nonneg_and_invalidate(
@@ -168,12 +191,18 @@ def resolve_forward_inputs(
                     future_map.output_tokens_buf,
                     batch.mix_running_indices,
                 )
+            # `input_ids` contains only the new tokens being forwarded in this step
+            # (everything prior is already in the KV cache). For mixed batch:
+            # `[extend tokens for prefill reqs..., 1 token per decode req...]`
             batch.input_ids = torch.cat([prefill_gpu, decode_gpu])
         else:
+            # Pure prefill / extend batch (no mixed-in decode reqs).
             batch.input_ids = prefill_gpu
         batch.prefill_input_ids_cpu = None
         batch.mix_running_indices = None
     elif batch.input_ids is None and future_map.spec_algo.is_none():
+        # Pure decode batch (non-spec): `input_ids` was cleared after the previous
+        # launch, so gather last step's sampled tokens directly on GPU.
         batch.input_ids = future_map.output_tokens_buf[batch.req_pool_indices]
         if _DEBUG_ASSERT:
             _assert_nonneg_and_invalidate(

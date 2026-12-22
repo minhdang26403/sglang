@@ -38,27 +38,52 @@ class BoundedLpmAdmission:
         self._long_queue_len = long_queue_len
         self._gate_calls = 0
         self._gate_competition: Optional[dict] = None
+        # True while draining a committed window (stays True until windows drain, even
+        # if the queue drops back below `_long_queue_len`).
         self.active = False
+        # Current active window (up to 64 requests), LPM-sorted and drained first.
         self.members: List[Req] = []
+        # Fallback/next window (up to 64 requests), lazily picked only if members of the
+        # current window were temporarily skipped; promoted once current window empties.
         self._next_members: List[Req] = []
+        # Locks in `_next_members` across iterations once picked (reset to False when
+        # promoted to `members`).
         self._next_selected = False
+        # Set of active-window requests deferred this pass (e.g., LoRA slots or storage
+        # prefetch not ready). When any request is skipped, admission can spill over
+        # into `_next_members` so blocked requests don't stall the pass. Cleared at the
+        # start of every pass.
         self._skipped: set[int] = set()
 
     def refresh(self, waiting_queue: List[Req]) -> bool:
         """Prune departed members and pick the next batch; returns whether
         bounded LPM engaged or released."""
+        # Bounded LPM is a middle ground between full LPM (Longest Prefix Match) and
+        # pure FCFS under deep queues. Full LPM prefix-matches and sorts the entire
+        # `waiting_queue` every step, which gets expensive on CPU and can starve older
+        # requests when newer ones keep matching hot prefixes. Falling back to pure FCFS
+        # avoids the CPU cost, but gives up prefix-cache reuse right when the server is
+        # under heavy load.
         was_active = self.active
         if not was_active and len(waiting_queue) <= self._long_queue_len:
             return False
         if was_active:
+            # Prune requests that left `waiting_queue` since the last pass (admitted or
+            # aborted). Prune both windows because skips in the active window may have
+            # allowed the last pass to admit from the fallback window too.
             live = {id(req) for req in waiting_queue}
             self.members = [r for r in self.members if id(r) in live]
             self._next_members = [r for r in self._next_members if id(r) in live]
         if not self.members:
+            # Current active window finished draining: promote the fallback window.
             self.members = self._next_members
             self._next_members = []
             self._next_selected = False
             if not self.members:
+                # Both windows are empty: start a fresh 64-request window from the front
+                # of `waiting_queue` only if the queue is still > `_long_queue_len` and
+                # the heuristic gate sees enough prefix-sharing benefit over FCFS;
+                # otherwise leave empty so Bounded LPM is inactive.
                 self.members = (
                     waiting_queue[:BOUNDED_LPM_WINDOW_SIZE]
                     if len(waiting_queue) > self._long_queue_len
@@ -124,14 +149,26 @@ class BoundedLpmAdmission:
         at most ``BOUNDED_LPM_WINDOW_SIZE`` requests.
         """
         self.reset_skipped()
+
+        # Yield the current active window first.
         yield from self.members
+
+        # Reached only if the admission loop finished the active window without breaking
+        # early (e.g., on budget exhaustion). Stop here if nothing was skipped; only
+        # yield the fallback window when skips occurred.
         if not self._skipped:
             return
+
+        # Select and lock in the fallback window once (reused across passes until the
+        # active window empties and `refresh` promotes it).
         if not self._next_selected:
             self._next_members = self.outside_members(waiting)[:BOUNDED_LPM_WINDOW_SIZE]
             self._next_selected = True
         if self._next_members:
+            # Compute prefix matches and LPM-sort the fallback window.
             self._rank(self._next_members)
+            # Yield the fallback window. At most one active window plus one fallback
+            # window are yielded in any scheduling pass.
             yield from self._next_members
 
     def retire(self, reqs: Iterable[Req]) -> None:
